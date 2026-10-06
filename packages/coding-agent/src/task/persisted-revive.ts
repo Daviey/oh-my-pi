@@ -35,6 +35,7 @@ import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
+import { loadSessionFile } from "../session/session-loader";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
@@ -296,7 +297,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	const entries = reopened.getEntries();
+	// Validate the contract from storage, not the reopened manager's
+	// entries: `open` may be intercepted (capability-shimmed managers in
+	// embedders, test doubles) while the transcript on disk remains the
+	// source of truth for what may be revived. Re-reading also rebuilds
+	// from a file rewritten after the factory's peek rather than a stale
+	// capture, and keeps `open` purely the writer/lock handle.
+	const loaded = await loadSessionFile(sessionFile, spec.sessionStorage);
+	const entries = loaded.entries;
 	const init = extractSessionInit(entries);
 	if (!init) {
 		await reopened.close();
@@ -568,6 +576,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		}));
 	} catch (error) {
 		mcpFollower?.dispose();
+		// The factory can reject before constructing an AgentSession and does
+		// not dispose an externally supplied manager — close the reopened manager
+		// so its live-pid owner claim does not pin the session against undo-tail
+		// gc in the parent.
+		void reopened.close().catch(() => {});
 		throw error;
 	}
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
@@ -599,25 +612,37 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			throw error;
 		}
 	}
-	mcpFollower?.bind(session);
-	// Clamp the active set to the persisted list: createAgentSession's
-	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
-	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
-	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
-	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
-	// Wire the extension runtime exactly as the live executor does. Without
-	// this the runner stays pre-init, every action method throws
-	// `ExtensionRuntimeNotInitializedError`, and a `tool_call` handler that
-	// touches a runtime action trips the fail-closed gate in `emitToolCall`,
-	// blocking every tool — including the hidden `yield` — in the revived
-	// agent. `session_start` also re-runs so extensions restore per-session
-	// state (issue #8824).
-	await initializeExtensions(session, {
-		reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
-	});
-	await replayRevivedAgentStart(session);
+	// Post-factory setup can still reject before the caller receives
+	// the session; on failure nobody disposes it, so guard the whole
+	// revival setup interval and dispose the constructed session (its
+	// dispose closes the reopened manager) rather than leaking both.
+	try {
+		mcpFollower?.bind(session);
+		// Clamp the active set to the persisted list: createAgentSession's
+		// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
+		// the original run didn't carry. Unknown/missing names are ignored.
+		await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+		// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
+		if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
+		// Wire the extension runtime exactly as the live executor does. Without
+		// this the runner stays pre-init, every action method throws
+		// `ExtensionRuntimeNotInitializedError`, and a `tool_call` handler that
+		// touches a runtime action trips the fail-closed gate in `emitToolCall`,
+		// blocking every tool — including the hidden `yield` — in the revived
+		// agent. `session_start` also re-runs so extensions restore per-session
+		// state (issue #8824).
+		await initializeExtensions(session, {
+			reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
+			reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+		});
+		await replayRevivedAgentStart(session);
+	} catch (err) {
+		// Post-factory wiring can still reject before the caller receives the
+		// session; on failure nobody disposes it — dispose the constructed
+		// session (its dispose closes the reopened manager) rather than leaking both.
+		void session.dispose().catch(() => {});
+		throw err;
+	}
 	// Cold revives must drive registry status themselves — createAgentSession
 	// doesn't wire this generically (the live path does it in the executor).
 	// The internal run-state signal precedes deferrable public `agent_end`,
