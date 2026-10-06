@@ -10,6 +10,8 @@ export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
+/** System-scope hub broker selector shared by the CLI dispatcher and worker launcher. */
+export const HUB_BROKER_WORKER_ARG = "__omp_worker_hub_broker";
 export const PARENT_WATCHDOG_WORKER_ARG = "__omp_worker_parent_watchdog";
 /** Subagent host worker selector shared by the CLI dispatcher and `SubagentWorker`. */
 export const SUBAGENT_WORKER_ARG = "__omp_worker_subagent";

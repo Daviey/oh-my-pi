@@ -49,6 +49,7 @@ import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-superv
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
+	HUB_BROKER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
 	JUDGMENT_CACHE_WORKER_ARG,
@@ -361,6 +362,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./subprocess/parent-watchdog-worker");
+		return true;
+	}
+	if (arg === HUB_BROKER_WORKER_ARG) {
+		// Worker selectors must dispatch before the normal command graph loads.
+		const { startHubBrokerFromEnvironment } = await import("./irc/remote/broker");
+		await startHubBrokerFromEnvironment();
 		return true;
 	}
 	if (arg === DAEMON_WORKER_ARG) {

@@ -13,6 +13,7 @@ import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { HubClientLike } from "./remote/client";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
@@ -81,12 +82,12 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { id?: string; localOnly?: boolean };
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, opts?: { suppressRelay?: boolean }): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -122,6 +123,20 @@ export interface IrcBusApi {
 	 * relay into the main transcript, no mesh. Rejects with the receiver's error, or when none is attached.
 	 */
 	handToReceiver(agentId: string, message: Pick<IrcMessage, "from" | "body">): Promise<void>;
+	/** Observe every outgoing send (fire-and-forget; listener errors are swallowed). */
+	onSend(listener: (message: IrcMessage) => void): () => void;
+	/** Observe every incoming delivery that reaches a live consumer. */
+	onDeliver(listener: (message: IrcMessage) => void): () => void;
+	/** Consume the oldest message matching `predicate`, leaving the rest of the mailbox intact. */
+	takeMatching(agentId: string, predicate: (message: IrcMessage) => boolean): IrcMessage | undefined;
+	/** Put a taken-but-unconsumed message back at the FRONT of the mailbox. */
+	redeliver(agentId: string, message: IrcMessage): void;
+	/** Attach the system-scope hub client. */
+	attachHubClient(client: HubClientLike): void;
+	/** Register (or clear with null) the handler answering peer RPC requests. */
+	setHubRequestHandler(
+		handler: ((msg: IrcMessage, from: string) => Promise<IrcMessage | null> | IrcMessage | null) | null,
+	): void;
 }
 
 /** Takes messages for an agent with no local session; see {@link IrcBusApi.attachReceiver}. */
@@ -180,12 +195,47 @@ export class IrcBus implements IrcBusApi {
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 	readonly #receivers = new Map<string, IrcReceiver>();
+	/** Send observers: fire-and-forget taps on every outgoing message (used by
+	 *  the hub RPC handler to capture the wake-turn relay reply). */
+	#sendListeners: ((message: IrcMessage) => void)[] = [];
+	/** Deliver observers: fire-and-forget taps on every incoming message that
+	 *  reaches a live consumer (waiter/injection/revival/extension receiver). */
+	#deliverListeners: ((message: IrcMessage) => void)[] = [];
+	/** System-scope hub client when attached; null keeps delivery strictly in-process. */
+	#hubClient: HubClientLike | null = null;
+	/** Registered peer-request handler; null = this process declines all. */
+	#hubRequestHandler: ((msg: IrcMessage, from: string) => Promise<IrcMessage | null> | IrcMessage | null) | undefined;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
 		this.#registry = registry;
 		// Lazy: the lifecycle global self-constructs against the global registry,
 		// so only touch it when a parked recipient actually needs reviving.
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
+	}
+
+	/**
+	 * Attach the system-scope hub client. Once attached, sends to ids absent
+	 * from the local registry are relayed through the broker (its `deliver`
+	 * frames re-enter THIS bus locally, reusing injected/woken/revived);
+	 * broadcast fan-out gains broker roster peers. Disabled/unreachable hub
+	 * never reaches this path.
+	 */
+	attachHubClient(client: HubClientLike): void {
+		this.#hubClient = client;
+		client.onDelivery(msg => {
+			// Relay re-enters the local machinery; never echo back over the socket.
+			void this.#deliver(msg, { suppressRelay: false });
+		});
+		// Transport-level RPC sink; the agent-side handler registers via
+		// {@link setHubRequestHandler} (no turn-logic wiring here).
+		client.onRequest((msg, from) => this.#hubRequestHandler?.(msg, from) ?? null);
+	}
+
+	/** Register (or clear with null) the handler answering peer RPC requests. */
+	setHubRequestHandler(
+		handler: ((msg: IrcMessage, from: string) => Promise<IrcMessage | null> | IrcMessage | null) | null,
+	): void {
+		this.#hubRequestHandler = handler ?? undefined;
 	}
 
 	/**
@@ -200,12 +250,26 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+	async send(msg: IrcSend, opts?: { suppressRelay?: boolean }): Promise<IrcDeliveryReceipt> {
+		const { localOnly, ...payload } = msg;
+		const message: IrcMessage = { ...payload, id: payload.id ?? Snowflake.next(), ts: Date.now() };
+		for (const listener of [...this.#sendListeners]) {
+			try {
+				listener(message);
+			} catch {
+				// Observer failures never block the send path.
+			}
+		}
+		// Local recipients take the in-process path synchronously — no await
+		// before #deliver, so park cancel-window timing is unchanged. Only unknown ids consult the hub.
+		if (this.#hubClient && !this.#registry.get(message.to)) {
+			const hubReceipt = await this.#deliverViaHub(message);
+			if (hubReceipt) return hubReceipt;
+		}
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, { localOnly, suppressRelay: opts?.suppressRelay });
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -218,6 +282,46 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 		return receipt;
+	}
+
+	/** Observe every outgoing send (fire-and-forget; listener errors are
+	 *  swallowed). Returns an unsubscribe function. */
+	onSend(listener: (message: IrcMessage) => void): () => void {
+		this.#sendListeners.push(listener);
+		return () => {
+			const index = this.#sendListeners.indexOf(listener);
+			if (index !== -1) this.#sendListeners.splice(index, 1);
+		};
+	}
+
+	/** Observe every incoming delivery that reaches a live consumer —
+	 *  waiter-resolved, injected into a session, revived, or handed to an
+	 *  extension receiver. Fire-and-forget; listener errors are swallowed. */
+	onDeliver(listener: (message: IrcMessage) => void): () => void {
+		this.#deliverListeners.push(listener);
+		return () => {
+			const index = this.#deliverListeners.indexOf(listener);
+			if (index !== -1) this.#deliverListeners.splice(index, 1);
+		};
+	}
+
+	/** Route a targeted send through the system-scope broker when the recipient
+	 *  is not a local registry ref and the hub is attached. Returns null to
+	 *  fall through to the in-process path (hub detached or broker failure). */
+	async #deliverViaHub(message: IrcMessage): Promise<IrcDeliveryReceipt | null> {
+		const client = this.#hubClient;
+		if (!client) return null;
+		const result = await client.publish(message, [{ agentId: message.to }]);
+		if (!result) return null;
+		const ok = result.results.find(entry => entry.to === message.to && entry.ok);
+		if (!ok) {
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: result.results.find(entry => entry.to === message.to)?.error ?? "hub publish failed",
+			};
+		}
+		return { to: message.to, outcome: "injected" };
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
@@ -315,7 +419,7 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(message: IrcMessage, options: { localOnly?: boolean; suppressRelay?: boolean }): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -348,7 +452,8 @@ export class IrcBus implements IrcBusApi {
 			} catch (error) {
 				return { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
 			}
-			this.#relayToMainUi(message);
+			this.#notifyDeliver(message);
+			if (!options.suppressRelay) this.#relayToMainUi(message);
 			return { to: message.to, outcome: "injected" };
 		}
 
@@ -392,7 +497,8 @@ export class IrcBus implements IrcBusApi {
 		const waiter = this.#takeMatchingWaiter(message);
 		if (waiter) {
 			waiter.resolve(message);
-			this.#relayToMainUi(message);
+			this.#notifyDeliver(message);
+			if (!options.suppressRelay) this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
@@ -403,7 +509,8 @@ export class IrcBus implements IrcBusApi {
 
 		try {
 			const delivery = await session.deliverIrcMessage(message);
-			this.#relayToMainUi(message);
+			this.#notifyDeliver(message);
+			if (!options.suppressRelay) this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
@@ -505,9 +612,44 @@ export class IrcBus implements IrcBusApi {
 		return this.#takeFromMailbox(agentId, msg => from === undefined || msg.from === from);
 	}
 
+	/** Consume the oldest message matching `predicate`, leaving the rest of
+	 *  the mailbox intact — no take/requeue churn for correlation scans. */
+	takeMatching(agentId: string, predicate: (message: IrcMessage) => boolean): IrcMessage | undefined {
+		const mailbox = this.#mailboxes.get(agentId);
+		if (!mailbox) return undefined;
+		const index = mailbox.findIndex(predicate);
+		if (index === -1) return undefined;
+		const [message] = mailbox.splice(index, 1);
+		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
+		return message;
+	}
+
+	/** Put a taken-but-unconsumed message back at the FRONT of the mailbox:
+	 *  oldest-first order is preserved for later `wait`/`take` callers. */
+	redeliver(agentId: string, message: IrcMessage): void {
+		let mailbox = this.#mailboxes.get(agentId);
+		if (!mailbox) {
+			mailbox = [];
+			this.#mailboxes.set(agentId, mailbox);
+		}
+		mailbox.unshift(message);
+	}
+
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
+	}
+
+	/** Fan out to deliver listeners (mirrors the send-listener loop; a
+	 *  throwing observer never blocks delivery). */
+	#notifyDeliver(message: IrcMessage): void {
+		for (const listener of [...this.#deliverListeners]) {
+			try {
+				listener(message);
+			} catch {
+				// Observer failures never block the deliver path.
+			}
+		}
 	}
 
 	#enqueue(message: IrcMessage): void {
