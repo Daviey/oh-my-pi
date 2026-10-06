@@ -687,7 +687,7 @@ export interface SessionMaintenanceHost {
 	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
 	offersSpotlightCompaction(): boolean;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
-	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
+	dropImages(opts?: { keepRecent?: number }): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
 		options: HandoffGenerationOptions,
@@ -731,6 +731,8 @@ export interface SessionShakeOptions {
 	requireArtifact?: boolean;
 	isCurrent?: () => boolean;
 	toolResultsOnly?: boolean;
+	/** Keep the most recent N image-bearing entries intact (default 1). */
+	keepRecent?: number;
 	/** Followup query or focus text used when ranking regions with Spotlight. */
 	query?: string;
 	/** Rank eligible regions with Spotlight before progressive trimming. */
@@ -826,6 +828,9 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  * frames fail their font fit), or `failed` when the render threw.
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
+
+/** Fixed per-image token estimate — matches the tokenizer fallback for inline image blocks. */
+const IMAGE_TOKEN_ESTIMATE = 1200;
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
@@ -1159,9 +1164,10 @@ export class SessionMaintenance {
 	}
 
 	/** Drop images from the active model's history without deleting them from the transcript. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		const result = await this.shake("images");
-		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
+	async dropImages(opts?: { keepRecent?: number }): Promise<{ removed: number; tokensFreed: number }> {
+		const result = await this.shake("images", { keepRecent: opts?.keepRecent ?? 1 });
+		const removed = result.imagesDropped ?? 0;
+		return { removed, tokensFreed: removed * IMAGE_TOKEN_ESTIMATE };
 	}
 
 	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
@@ -1270,7 +1276,20 @@ export class SessionMaintenance {
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			let removed = 0;
 			let tokensFreed = 0;
+			const keepRecent = Math.max(0, opts.keepRecent ?? 1);
+			const keep = new Set<number>();
+			if (keepRecent > 0) {
+				let kept = 0;
+				for (let index = branchEntries.length - 1; index >= 0 && kept < keepRecent; index--) {
+					const candidate = branchEntries[index];
+					if (candidate && applyShakeImages(candidate).removed > 0) {
+						keep.add(index);
+						kept++;
+					}
+				}
+			}
 			for (const [index, original] of branchEntries.entries()) {
+				if (keep.has(index)) continue;
 				const { entry, removed: dropped } = applyShakeImages(original);
 				if (!dropped) continue;
 				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
@@ -4785,6 +4804,14 @@ export class SessionMaintenance {
 		const supersedeResult = this.#usesExperimentalContextManagement()
 			? undefined
 			: await this.#pruneStaleToolResults();
+		// Auto recency-strip: older screenshots are already summarized by the
+		// assistant replies that followed them, so their pixel data is dead
+		// weight in every subsequent prompt. Cheap bail (no strippable images
+		// behind the newest one → zero work, no rewrite); same every-turn,
+		// pre-threshold slot as the stale-result pass.
+		const { stripStaleImages } = cfgCompaction.get(this.#host.settings);
+		const stripResult =
+			stripStaleImages && !this.#usesExperimentalContextManagement() ? await this.dropImages() : undefined;
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -4796,7 +4823,8 @@ export class SessionMaintenance {
 		// Case 4: Threshold - turn succeeded but context is getting large
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
-		const maintenanceTokensFreed = supersedeResult?.tokensSaved ?? 0;
+		const maintenanceTokensFreed =
+			(supersedeResult?.tokensSaved ?? 0) + (stripResult?.tokensFreed ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
 		// not just an error-specific one; alias it locally so the threshold intent
@@ -6081,7 +6109,7 @@ export class SessionMaintenance {
 		if (signal.aborted) return false;
 		let imagesDropped = 0;
 		try {
-			imagesDropped = (await this.#host.dropImages()).removed;
+			imagesDropped = (await this.#host.dropImages({ keepRecent: 0 })).removed;
 			if (imagesDropped > 0) this.#host.rebaseAfterCompaction();
 		} catch (error) {
 			logger.warn("Dead-end image-drop rescue failed", {

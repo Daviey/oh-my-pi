@@ -149,7 +149,7 @@ describe("async speculative compaction", () => {
 			obfuscateTextForProvider: (text: string | undefined) => text,
 			obfuscatePreparationForProvider: <T>(preparation: T) => preparation,
 			shake: async () => ({ modified: false, tokensRemoved: 0 }),
-			dropImages: async () => ({ removed: 0 }),
+			dropImages: async () => ({ removed: 0, tokensFreed: 0 }),
 			runRecoveryCompactionWithRollback: async () => ({ continuationScheduled: false }),
 			...overrides,
 		};

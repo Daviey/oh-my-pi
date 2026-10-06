@@ -35,6 +35,7 @@ export * as prompt from "./prompt";
 export * as ptree from "./ptree";
 export * from "./read-selector";
 export { AbortError, ChildProcess, Exception, NonZeroExitError } from "./ptree";
+export * from "./redact-secrets";
 export * from "./runtime-install";
 export * from "./sanitize-text";
 export * from "./slugify";
