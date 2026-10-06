@@ -104,23 +104,38 @@ export interface ServedModelMismatch {
 	readonly requested: string;
 	readonly served: string;
 	readonly provider: string;
+	readonly upstreamProvider?: string;
+	readonly routingReport?: {
+		readonly route: string;
+		readonly reason: string;
+		readonly failovers: readonly { readonly provider: string }[];
+	};
 }
 
 /** The served-model marker. */
 export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode {
-	const { requested, served, provider } = props.info;
+	const { requested, served, provider, upstreamProvider, routingReport } = props.info;
 	const providerName = providerDisplayName(provider);
+	const via = upstreamProvider ? `${provider}/${upstreamProvider}` : providerName;
+	let detail = "";
+	if (routingReport) {
+		detail += ` · ${routingReport.route}/${routingReport.reason}`;
+		if (routingReport.failovers.length > 0) {
+			detail += ` (${routingReport.failovers.map(f => f.provider).join(",")}-failed)`;
+		}
+	}
+	const label = `served ${served} · requested ${requested} · via ${via}${detail}`;
 	return (
 		<MessageDivider
 			glyph="status.warning"
-			label={`served ${served} · requested ${requested} · via ${providerName}`}
+			label={label}
 			labelColor="warning"
 			ruleColor="dim"
 			ruleWidth={10}
 			role="omp.marker.served-model"
 			native={{
 				icon: "warn",
-				label: `Served ${served} · requested ${requested} · via ${providerName}`,
+				label: `Served ${served} · requested ${requested} · via ${via}`,
 			}}
 		/>
 	);

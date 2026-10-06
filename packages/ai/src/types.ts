@@ -1863,6 +1863,16 @@ export interface ContextSnapshot {
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
 }
+export interface RoutingReport {
+	requested: string;
+	route: string;
+	reason: string;
+	method: string;
+	failovers: {
+		provider: string;
+		reason: string;
+	}[];
+}
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */
 export interface RefusalStreamEvent {
@@ -1947,6 +1957,8 @@ export interface AssistantMessage {
 	 * the session's live setting may already have changed.
 	 */
 	serviceTier?: ServiceTier;
+	/** Router decision trace when a gateway/route layer selected or failed over providers. */
+	routingReport?: RoutingReport;
 	usage: Usage;
 	/**
 	 * Visible output tokens a history rewrite (shake) has since removed from

@@ -607,6 +607,41 @@ describe("AgentSession shake", () => {
 			expect(JSON.stringify(custom)).not.toContain('"image"');
 			expect(sessionManager.getEntry(custom!.id)).toMatchObject({ content: [{ type: "text", text: "note" }, PNG] });
 		});
+
+		it("keeps the most recent image turn and strips older ones (recency-strip)", async () => {
+			const pngB: ImageContent = { type: "image", data: "iVBORw0KGg=", mimeType: "image/png" };
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "old screenshot" }, PNG],
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "new screenshot" }, pngB],
+				timestamp: Date.now() + 1,
+			});
+
+			const result = await session.shake("images");
+
+			expect(result).toMatchObject({ mode: "images", imagesDropped: 1 });
+			const contents = branchUsers().map(message => message.content);
+			expect(contents[0]?.some(block => block.type === "text" && block.text === "old screenshot")).toBe(true);
+			expect(contents[1]?.some(block => block.type === "image")).toBe(true);
+		});
+
+		it("strips every image when keepRecent: 0 (dead-end rescue contract)", async () => {
+			sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "look" }, PNG],
+				timestamp: Date.now(),
+			});
+
+			const removed = await session.dropImages({ keepRecent: 0 });
+
+			expect(removed.removed).toBe(1);
+			const content = branchUsers()[0]?.content ?? [];
+			expect(content.some(block => block.type === "image")).toBe(false);
+		});
 	});
 
 	describe("thinking", () => {

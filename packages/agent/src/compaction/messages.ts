@@ -26,6 +26,13 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Persisted rollback ownership, stamped by the coding agent when the
+	 * message enters the prompt flow (`/undo`, `/revert`). Siblings of
+	 * `details` so extension payloads of any shape — including primitives
+	 * and arrays — stay untouched; forwarded verbatim to the journal entry
+	 * and replay. */
+	userTurn?: boolean;
+	promptPrelude?: boolean;
 	timestamp: number;
 }
 

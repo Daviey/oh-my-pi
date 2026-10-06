@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, RoutingReport } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 
 /** A turn whose response provably came from a different model than was requested. */
@@ -11,6 +11,7 @@ export interface ServedModelMismatch {
 	provider: string;
 	/** Upstream host the provider routed to, when it reported one (OpenRouter's `provider`). */
 	upstreamProvider?: string;
+	routingReport?: RoutingReport;
 }
 
 /**
@@ -29,7 +30,18 @@ export function detectServedModelMismatch(message: AssistantMessage): ServedMode
 	if (!served || served === message.model) return undefined;
 	const requested = classifyModel(message.provider, message.model, { lenient: true });
 	const actual = classifyModel(message.provider, served, { lenient: true });
-	if (requested.class === "unknown" || actual.class === "unknown") return undefined;
+	if (!actual || actual.class === "unknown") return undefined;
+	// Route alias (e.g. "default") is unknown to the catalog: the router
+	// resolved it to a concrete model, so a known served id IS the substitution.
+	if (requested.class === "unknown") {
+		return {
+			requested: message.model,
+			served,
+			provider: message.provider,
+			...(message.upstreamProvider ? { upstreamProvider: message.upstreamProvider } : {}),
+			...(message.routingReport ? { routingReport: message.routingReport } : {}),
+		};
+	}
 	if (
 		requested.class === actual.class &&
 		requested.family === actual.family &&
@@ -42,6 +54,7 @@ export function detectServedModelMismatch(message: AssistantMessage): ServedMode
 		served,
 		provider: message.provider,
 		...(message.upstreamProvider ? { upstreamProvider: message.upstreamProvider } : {}),
+		...(message.routingReport ? { routingReport: message.routingReport } : {}),
 	};
 }
 
