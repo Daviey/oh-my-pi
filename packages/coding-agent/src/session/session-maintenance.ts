@@ -1282,7 +1282,14 @@ export class SessionMaintenance {
 				let kept = 0;
 				for (let index = branchEntries.length - 1; index >= 0 && kept < keepRecent; index--) {
 					const candidate = branchEntries[index];
-					if (candidate && applyShakeImages(candidate).removed > 0) {
+					// Recency protects conversation image turns only — tool-result
+					// images are maintenance content and always droppable.
+					if (
+						candidate &&
+						candidate.type === "message" &&
+						candidate.message.role !== "toolResult" &&
+						applyShakeImages(candidate).removed > 0
+					) {
 						keep.add(index);
 						kept++;
 					}
