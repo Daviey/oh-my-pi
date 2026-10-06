@@ -582,6 +582,9 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Persisted rollback ownership forwarded from the stamped CustomMessage
+	 * (`/undo`, `/revert`); never nested inside the extension-owned details. */
+	userTurn?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
 }

@@ -698,7 +698,12 @@ export function buildBranchContext(
 				}
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message);
+			if (message) {
+				// Persisted rollback ownership rides beside `details`, never in it.
+				if (entry.userTurn === true) message.userTurn = true;
+				if (entry.promptPrelude === true) message.promptPrelude = true;
+				pushMessage(message);
+			}
 		} else if (options?.transcript && entry.type === "custom") {
 			if (
 				entry.customType === SHAKE_DELTA_TYPE &&
