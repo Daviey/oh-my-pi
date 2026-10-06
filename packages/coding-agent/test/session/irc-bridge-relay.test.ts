@@ -1,3 +1,6 @@
+import { randomUUID as crypto_randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -20,6 +23,7 @@ function makeBridge(streaming: boolean) {
 	const woken: AgentMessage[][] = [];
 	const steered: AgentMessage[] = [];
 	const observed: AgentSessionEvent[] = [];
+	const sessionFile = path.join(tmpdir(), `irc-bridge-test-${crypto.randomUUID()}.jsonl`);
 	const host = {
 		agent: { steer: (message: AgentMessage) => steered.push(message) } as unknown as Agent,
 		isDisposed: () => false,
@@ -27,6 +31,7 @@ function makeBridge(streaming: boolean) {
 		planModeEnabled: () => false,
 		emitSessionEvent: async (event: AgentSessionEvent) => observed.push(event),
 		wakeForIrc: (records: AgentMessage[]) => woken.push(records),
+		sessionManager: { getSessionFile: () => sessionFile },
 	} as unknown as IrcBridgeHost;
 	const session = {} as AgentSession;
 	if (streaming)
@@ -120,3 +125,12 @@ describe("IrcBridge with a streaming recipient", () => {
 		}
 	});
 });
+	it("drops a redelivered msg.id (persisted seen-set idempotency)", async () => {
+		const { bridge, woken } = makeBridge(false);
+		const msg = { id: `dup-${crypto.randomUUID()}`, from: "B", to: "A", body: "once only", ts: Date.now() };
+		const first = await bridge.deliver(msg);
+		const second = await bridge.deliver({ ...msg });
+		expect(first).toBe("woken");
+		expect(second).toBe("injected"); // second delivery of the same id drops
+		expect(woken).toHaveLength(1); // only the first woke a turn
+	});

@@ -48,6 +48,7 @@ import * as telemetrySettings from "../telemetry-settings";
 import * as spotlightSettings from "../spotlight/settings";
 import * as perfSettings from "../perf/settings";
 import * as auxiliaryModelPolicy from "./auxiliary-model-policy";
+import * as hubSettings from "../hub/settings";
 
 const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	configModelSettings,
@@ -92,6 +93,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	spotlightSettings,
 	perfSettings,
 	auxiliaryModelPolicy,
+	hubSettings,
 ];
 
 /** Domains listed immediately before `before` (a setting of a DOMAINS entry) instead of in DOMAINS order. */
