@@ -60,7 +60,6 @@ import {
 	SessionManager,
 	sameJournalIdentity,
 } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
 import {
 	cfgGcArchive,
 	cfgGcBlobs,
