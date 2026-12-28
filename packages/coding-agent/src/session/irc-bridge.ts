@@ -285,17 +285,17 @@ export class IrcBridge {
 		// message, or a broadcast leg, gets a turn of its own: a broadcast asks
 		// everyone, so answering it must never replace a finished report.
 		let fromDescendant = false;
-		const seen = new Set<string>();
+		const descended = new Set<string>();
 		for (
 			let id = registry.get(msg.from)?.parentId;
-			id !== undefined && !seen.has(id);
+			id !== undefined && !descended.has(id);
 			id = registry.get(id)?.parentId
 		) {
 			if (id === msg.to) {
 				fromDescendant = true;
 				break;
 			}
-			seen.add(id);
+			descended.add(id);
 		}
 		// The recipient's ancestor: its parent, grandparent, and so on. The main
 		// agent is the only broadcaster and every subagent descends from it, so a

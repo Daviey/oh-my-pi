@@ -1,5 +1,6 @@
 import { USER_AGENT, getInstallId, untilAborted } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { buildModel } from "../build";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
 	apiRouteExactModelIds,
@@ -5085,7 +5086,20 @@ function mapCopilotModel(
 	return base;
 }
 
-export function githubCopilotModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+/** Raw host discovery; the provider descriptor explicitly opts into the synthetic Auto row. */
+export async function discoverGitHubCopilotModelsForAuto(
+	config: ProviderConfig,
+	signal?: AbortSignal,
+): Promise<Model<Api>[]> {
+	const discover = githubCopilotModelManagerOptions(config).fetchDynamicModels;
+	if (!discover) throw new Error("A Copilot access token is required to discover Auto's model pool");
+	return ((await discover(signal)) ?? []).map(model => buildModel(model));
+}
+
+export function githubCopilotModelManagerOptions(
+	config?: ProviderConfig,
+	includeAuto = false,
+): ModelManagerOptions<Api> {
 	const rawApiKey = config?.apiKey;
 	const configuredBaseUrl = config?.baseUrl ?? "https://api.githubcopilot.com";
 	const parsedApiKey = rawApiKey ? parseGitHubCopilotApiKey(rawApiKey) : undefined;
@@ -5109,7 +5123,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 		// Wire identity constants, not credentials: lets the cache restore headers for unbundled ids.
 		restorableHeaderFallback: { ...COPILOT_API_HEADERS },
 		...(apiKey && {
-			fetchDynamicModels: async () => {
+			fetchDynamicModels: async signal => {
 				const fetchImpl = discoveryFetch(config?.fetch);
 				const requestBaseUrl = isPersonalGitHubCopilotBaseUrl(baseUrl)
 					? ((await withOpenAICompatibleDiscoveryTimeout(DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS, signal =>
@@ -5141,6 +5155,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 						}
 					},
 					fetch: fetchImpl,
+					signal,
 				});
 				if (models === null) return null;
 				// A real upstream id always wins over a synthesized variant with the same id.
@@ -5151,12 +5166,9 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 						models.push(variant);
 					}
 				}
-				// Append the synthetic "Auto" pseudo-model. The server's auto-selection
-				// session (POST /models/session) unlocks gated models for Free/Student
-				// tiers and task-routes across the pool; omp resolves it to a concrete
-				// model per request in stream.ts. The api here is a placeholder — the
-				// resolver swaps the whole model (incl. api family) from the chosen id.
-				if (!takenIds.has("auto")) {
+				if (includeAuto && !takenIds.has("auto")) {
+					// Auto's resolver consumes only the concrete raw pool from this helper;
+					// its api placeholder is replaced with the chosen model before streaming.
 					models.push({
 						id: "auto",
 						name: "Auto",

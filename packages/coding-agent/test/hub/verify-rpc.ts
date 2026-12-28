@@ -3,12 +3,18 @@ import { HubClient } from "../../src/irc/remote/client";
 
 async function main() {
 	const targetPid = Number(process.env.TARGET_PID ?? 0);
-	if (!targetPid) { console.error("TARGET_PID required"); process.exit(1); }
+	if (!targetPid) {
+		console.error("TARGET_PID required");
+		process.exit(1);
+	}
 	const client = await HubClient.connect({
 		socketPath: "/home/dave/.omp/agent/hub.sock",
 		identity: { agentId: "verifier", project: "rpc-verify", status: "running" as const, pid: process.pid },
 	});
-	if (!client) { console.error("FAIL: no hub client"); process.exit(1); }
+	if (!client) {
+		console.error("FAIL: no hub client");
+		process.exit(1);
+	}
 	console.log("connected; firing RPC at Main/" + targetPid);
 	const t0 = Date.now();
 	const rosterRow = (await client.roster()).find(r => r.pid === targetPid);

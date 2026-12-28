@@ -8,7 +8,7 @@
 import * as net from "node:net";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc-types";
 import {
 	assertValidForumChannel,
 	DEFAULT_HUB_IDLE_GRACE_MS,
@@ -190,7 +190,11 @@ export class HubClient {
 	 * {@link onRequest} handler may answer). Resolves null on timeout or
 	 * when no reachable peer exists, mirroring publish's null-on-miss.
 	 */
-	async request(msg: IrcMessage, targets: HubTarget[], timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS): Promise<HubRequestResult | null> {
+	async request(
+		msg: IrcMessage,
+		targets: HubTarget[],
+		timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+	): Promise<HubRequestResult | null> {
 		const socket = this.#socket;
 		if (!socket || this.#closed) return null;
 		const id = `rpc-${randomUUID()}`;
@@ -201,7 +205,15 @@ export class HubClient {
 		}, timeoutMs);
 		timer.unref?.();
 		this.#replies.set(id, { resolve, timer });
-		socket.write(encodeFrame({ type: "request", id, msg: stampSenderSession(msg, this.#identity), targets, timeoutMs }) as string);
+		socket.write(
+			encodeFrame({
+				type: "request",
+				id,
+				msg: stampSenderSession(msg, this.#identity),
+				targets,
+				timeoutMs,
+			}) as string,
+		);
 		return promise;
 	}
 
@@ -427,7 +439,14 @@ export class HubClient {
 		const socket = this.#socket;
 		if (!answer || !socket || this.#closed) return;
 		try {
-			socket.write(encodeFrame({ type: "reply", id: frame.id, from: this.#identity?.agentId ?? "", msg: stampSenderSession(answer, this.#identity) }) as string);
+			socket.write(
+				encodeFrame({
+					type: "reply",
+					id: frame.id,
+					from: this.#identity?.agentId ?? "",
+					msg: stampSenderSession(answer, this.#identity),
+				}) as string,
+			);
 		} catch {
 			// best-effort answer; the requester times out without it
 		}
@@ -437,12 +456,13 @@ export class HubClient {
 	 * Send a request and await the matching response frame. Keyed by response
 	 * type: hello→welcome, roster→roster, publish→publishAck, ping→pong.
 	 */
-	static readonly #RESPONSE_TYPE: Partial<Record<Exclude<HubClientFrame["type"], undefined>, HubServerFrame["type"]>> = {
-		hello: "welcome",
-		roster: "roster",
-		publish: "publishAck",
-		ping: "pong",
-	};
+	static readonly #RESPONSE_TYPE: Partial<Record<Exclude<HubClientFrame["type"], undefined>, HubServerFrame["type"]>> =
+		{
+			hello: "welcome",
+			roster: "roster",
+			publish: "publishAck",
+			ping: "pong",
+		};
 
 	#request(frame: HubClientFrame): Promise<HubServerFrame | null> {
 		const socket = this.#socket;

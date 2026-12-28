@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { configureHub, ensureHubClient, isHubEnabled, resetHubForTests } from "@oh-my-pi/pi-coding-agent/irc/remote/hub-manager";
+import {
+	configureHub,
+	ensureHubClient,
+	isHubEnabled,
+	resetHubForTests,
+} from "@oh-my-pi/pi-coding-agent/irc/remote/hub-manager";
 
 afterEach(() => {
 	resetHubForTests();
@@ -7,7 +12,12 @@ afterEach(() => {
 
 describe("hub transport gate (fail-closed)", () => {
 	it("unimplemented transport config: ensureHubClient resolves null, hub self-disables", async () => {
-		configureHub({ enabled: true, socketPath: "/tmp/hub-gate-test.sock", transport: "redis", remoteUrl: "redis://pico:6379" });
+		configureHub({
+			enabled: true,
+			socketPath: "/tmp/hub-gate-test.sock",
+			transport: "redis",
+			remoteUrl: "redis://pico:6379",
+		});
 		expect(isHubEnabled()).toBe(true);
 		const client = await ensureHubClient();
 		expect(client).toBeNull();

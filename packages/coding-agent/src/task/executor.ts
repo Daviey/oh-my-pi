@@ -5464,7 +5464,8 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
 				await initializeExtensions(revived, {
 					reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-					reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+					reportRuntimeError: err =>
+						logger.error("Extension error", { path: err.extensionPath, error: err.error }),
 					filterActiveTools: withoutParentOwnedTools,
 				});
 				await replayRevivedAgentStart(revived);

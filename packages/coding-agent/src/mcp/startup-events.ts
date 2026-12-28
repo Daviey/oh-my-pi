@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
-import { redactSecrets, sanitizeText } from "@oh-my-pi/pi-utils";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { redactMcpErrorText } from "../utils/error-redaction";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 
@@ -48,7 +49,7 @@ function formatServerCount(count: number): string {
 function sanitizeMcpStatusError(error: string): string {
 	// Error strings embed URLs (which carry key-laden query params) and can
 	// echo Authorization headers — strip credential shapes before display.
-	return sanitizeMcpStatusText(redactSecrets(error), TRUNCATE_LENGTHS.CONTENT);
+	return sanitizeMcpStatusText(redactMcpErrorText(error), TRUNCATE_LENGTHS.CONTENT);
 }
 
 export function formatMCPLoginWarning(serverName: string, warning: string): string {

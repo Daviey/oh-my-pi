@@ -291,7 +291,15 @@ async function writeOwnerSidecar(sessionFile: string): Promise<boolean> {
  * one-line-per-manager contract as the async variant.
  */
 function writeOwnerSidecarSync(sessionFile: string): boolean {
-	const lock = tryAcquireFileLock(ownerSidecarPath(sessionFile));
+	let lock: FileLockHandle | null;
+	try {
+		lock = tryAcquireFileLock(ownerSidecarPath(sessionFile));
+	} catch {
+		// The persistent lock file cannot be created (e.g. a read-only
+		// session dir): ownership is best-effort like the async variant,
+		// so callers see a failed claim instead of a raw lock error.
+		return false;
+	}
 	if (!lock) {
 		// A same-process holder is one of OUR queued async sidecar ops:
 		// while we hold the OS lock, no other process can be inside a
@@ -354,20 +362,6 @@ async function readUndoTailPruneMarker(
 		if (isEnoent(error)) return undefined;
 		throw error;
 	}
-}
-
-async function markUndoTailPruneInProgress(sessionFile: string): Promise<void> {
-	// Record the process start identity beside the pid so a recycled pid is
-	// never mistaken for the still-running pruner.
-	const token = processStartToken(process.pid);
-	const payload = token === undefined ? `${process.pid}\n` : `${process.pid} ${token}\n`;
-	await withOwnerSidecarLock(sessionFile, () =>
-		fs.promises.writeFile(pruneMarkerPath(sessionFile), payload, { encoding: "utf-8", mode: 0o600 }),
-	);
-}
-
-async function clearUndoTailPruneMarker(sessionFile: string): Promise<void> {
-	await withOwnerSidecarLock(sessionFile, () => fs.promises.rm(pruneMarkerPath(sessionFile), { force: true }));
 }
 
 /**
@@ -2412,7 +2406,6 @@ export class SessionManager {
 		return sessionWriterOwners.get(key) === undefined;
 	}
 
-
 	#scheduleDiskWork(work: () => Promise<void>, options: DiskQueueOptions = {}): Promise<void> {
 		const epoch = options.epoch ?? this.#diskEpoch;
 		const scheduled = this.#diskTail
@@ -2592,7 +2585,7 @@ export class SessionManager {
 		// source and keep the destination they already claimed. The full
 		// per-file count is shed — a file can legitimately hold more than
 		// one contribution (registration plus a transfer preclaim).
-		for (const [file, count] of [...this.#ownerClaims]) {
+		for (const [file, count] of this.#ownerClaims) {
 			if (except !== undefined && file === except) continue;
 			for (let i = 0; i < count; i++) this.#releaseOwnerClaim(file);
 		}
@@ -2979,11 +2972,7 @@ export class SessionManager {
 		// queueing a rewrite past it would interleave with the holder's
 		// replacement or fork the session. The established owner and any
 		// manager that has already written keep the move-off grace.
-		if (
-			this.#sessionOwnedElsewhere() &&
-			this.#directSessionFileAdoption &&
-			this.#foreignWriterHoldsSessionFile()
-		) {
+		if (this.#sessionOwnedElsewhere() && this.#directSessionFileAdoption && this.#foreignWriterHoldsSessionFile()) {
 			throw new SessionFileLockError(this.#sessionFile!);
 		}
 		if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
@@ -3242,7 +3231,8 @@ export class SessionManager {
 						} catch {
 							this.#loadedJournalIdentity = undefined;
 						}
-					}				} catch (error) {
+					}
+				} catch (error) {
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
 						// Publish the whole transcript against what the recovery found on the next pass.
@@ -3384,9 +3374,7 @@ export class SessionManager {
 				// this process (see #appendWriter).
 				const key = lockPathFor(this.#sessionFile);
 				sessionFileLockHolders.set(key, (sessionFileLockHolders.get(key) ?? 0) + 1);
-				this.#storage.withSessionFileLockSync(this.#sessionFile, () =>
-					this.#appendToCurrentSessionFile(entry),
-				);
+				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(entry));
 			} catch (err) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
@@ -3483,6 +3471,7 @@ export class SessionManager {
 			// the entry into the in-memory tree, so a rethrown lock error
 			// that left #fileIsCurrent true would let the next append take
 			// the hot path, persist only that later entry, and orphan the
+			// the hot path, persist only that later entry, and orphan the
 			// locked-out one (its parentId names an id never written).
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -3494,7 +3483,8 @@ export class SessionManager {
 				this.#rewriteSynchronously();
 				return;
 			}
-			if (err instanceof SessionFileLockError) throw err;			this.#noteDiskFailure(err);
+			if (err instanceof SessionFileLockError) throw err;
+			this.#noteDiskFailure(err);
 		}
 	}
 
@@ -3902,7 +3892,8 @@ export class SessionManager {
 	}
 
 	restoreState(snapshot: SessionManagerStateSnapshot, options?: { requireDurableOwnership?: boolean }): void {
-		this.#moveWriter.assertWritable();		this.#closeWriterEventually();
+		this.#moveWriter.assertWritable();
+		this.#closeWriterEventually();
 		// Restoring the SAME session must not churn its ownership claim:
 		// switchSession's rollback lands here after a failed switch, and an
 		// unregister→re-register gap there lets gc publish beneath the
@@ -4186,7 +4177,7 @@ export class SessionManager {
 			// count for the file stays. A failed switch cannot orphan the old
 			// session's claim, and the gated load's new-file claims are dropped
 			// here in full.
-			// NEUTER: old all-or-nothing release
+			// A failed same-file reload retains only claims held before this attempt.
 			const established = this.#ownerClaims.get(resolvedSessionFile) ?? 0;
 			if ((previousClaims.get(resolvedSessionFile) ?? 0) === 0) {
 				for (let i = 0; i < established; i++) this.#releaseOwnerClaim(resolvedSessionFile);
@@ -4357,7 +4348,8 @@ export class SessionManager {
 
 	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
 	async waitForArtifactCopy(): Promise<void> {
-		await this.#pendingArtifactCopy?.done;	}
+		await this.#pendingArtifactCopy?.done;
+	}
 
 	/**
 	 * Start a new session and persist its header before returning, except for a
@@ -4510,7 +4502,8 @@ export class SessionManager {
 		// session's claim (queued after, in tail order) so both files stay
 		// correctly accounted through the switch.
 		this.#unregisterOwnerSidecar(forkedSessionFile);
-		this.#sessionFile = forkedSessionFile;		this.#expectedDiskSize = null;
+		this.#sessionFile = forkedSessionFile;
+		this.#expectedDiskSize = null;
 		await this.#sidecarTail;
 		this.#header = {
 			type: "session",
@@ -4722,10 +4715,7 @@ export class SessionManager {
 					// continuations) recognize their own holder instead of
 					// contending it as a foreign writer.
 					sourceLockKey = lockPathFor(oldSessionFile);
-					sessionFileLockHolders.set(
-						sourceLockKey,
-						(sessionFileLockHolders.get(sourceLockKey) ?? 0) + 1,
-					);
+					sessionFileLockHolders.set(sourceLockKey, (sessionFileLockHolders.get(sourceLockKey) ?? 0) + 1);
 				}
 
 				let sessionMoved = false;
@@ -5215,11 +5205,15 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
-		// Closing gives up this process's ownership claims, those that switches in flight hold
-		// included; a later write reclaims the session.
-		SessionManager.#giveUpClaim(this.#sessionClaim);
+		// Detach this process's ownership claims, those that switches in flight hold
+		// included, from this manager now; a later write reclaims the session. Their
+		// OS leases stay held until the writer close and owner-sidecar removal below
+		// have settled, so a concurrent undo-tail gc cannot classify the session as
+		// unowned while this close is still rewriting or closing its journal.
+		const closingClaims = new Set<OwnedSessionClaim>();
+		if (this.#sessionClaim) closingClaims.add(this.#sessionClaim);
 		this.#sessionClaim = undefined;
-		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
+		for (const claim of this.#switchClaims.values()) closingClaims.add(claim);
 		this.#switchClaims.clear();
 		// The divergent-journal flush must run while the owner claim is STILL
 		// held: releasing the claim first lets a concurrent undo-tail gc
@@ -5275,6 +5269,7 @@ export class SessionManager {
 				logger.warn("Session owner sidecar claim survived close", { sessionFile: file, claims: count });
 			}
 		}
+		for (const claim of closingClaims) SessionManager.#giveUpClaim(claim);
 		// Closing gives up this process's ownership lease; a later write
 		// reclaims it. Released AFTER the sidecar claims above settle (the
 		// same gc-vs-close ordering that keeps the writer close and the
@@ -5282,9 +5277,6 @@ export class SessionManager {
 		// id-keyed lease lives until process exit and every other process
 		// resuming the session bounces to a sibling (or refuses a moveTo)
 		// long after this manager went away.
-		const claim = this.#sessionClaim;
-		claim?.release?.();
-		if (claim) claim.release = undefined;
 		await this.#pendingArtifactCopy?.done;
 		await this.#dropIfEmptyAndNoDraft();
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
@@ -6213,7 +6205,8 @@ export class SessionManager {
 		const published = await this.#rewriteAtomically();
 		// Readers that edited the journal in place may have loaded stowed fields.
 		this.#stowColdEntries();
-		return published;	}
+		return published;
+	}
 
 	/**
 	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
@@ -6283,7 +6276,8 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
-		ownership?: Partial<Pick<CustomMessageEntry, "userTurn" | "promptPrelude">>,	): string {
+		ownership?: Partial<Pick<CustomMessageEntry, "userTurn" | "promptPrelude">>,
+	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
 			content,
@@ -6303,7 +6297,8 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude: ownership?.promptPrelude ?? promptPrelude,
-			userTurn: ownership?.userTurn,			...fresh,
+			userTurn: ownership?.userTurn,
+			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
 			// preparation / hook time from the prompt→yield anchor.
@@ -6697,212 +6692,6 @@ export class SessionManager {
 	}
 
 	/**
-	 * gc: prune the off-branch tails of older user-undo branches, keeping the
-	 * newest `keep` tails intact so their `/redo` still works.
-	 *
-	 * Only entries unreachable from the current leaf are removed; the active
-	 * path is never touched. Pruned markers keep their metadata (steps, count)
-	 * but are scrubbed of `droppedPrompts` and `undoOf` — after the tail is
-	 * gone, the prompt list would be the last surviving copy of content the
-	 * operator explicitly retracted.
-	 */
-	async pruneUserUndoTails(
-		keep = 1,
-		apply = true,
-	): Promise<{
-		markers: number;
-		removed: number;
-		skippedLive?: boolean;
-		/** Identity statted immediately after the publish, so callers can
-		 *  detect third-party writes that land between publish and their
-		 *  next read (the rewrite's atomic rename changes the inode, so a
-		 *  pre-prune identity can never match). */
-		published?: JournalIdentity;
-	}> {
-		// Already-pruned markers (scrubbed of undoOf, stamped prunedAt) are
-		// excluded so repeated runs are idempotent and never rewrite a file
-		// just to refresh prunedAt.
-		const markers = this.#entries.filter(entry => {
-			if (entry.type !== "branch_summary") return false;
-			const details = (entry as BranchSummaryEntry).details as
-				| { kind?: string; undoOf?: string | null; prunedAt?: string }
-				| undefined;
-			if (details?.kind !== "user-undo") return false;
-			return !!details.undoOf && !details.prunedAt;
-		}) as BranchSummaryEntry[];
-		if (markers.length <= keep) return { markers: 0, removed: 0 };
-
-		// Reachability from the current leaf (active path + its ancestors).
-		const reachable = new Set<string>();
-		for (let id = this.getLeafId(); id;) {
-			reachable.add(id);
-			id = this.#index.get(id)?.parentId ?? null;
-		}
-
-		// Retained markers stay fully redoable, which protects more than their
-		// own tail: a newer undo can live inside an older undo's tail (undo,
-		// redo back into it, undo again), and its marker is topologically a
-		// descendant of that tail. Deleting the older tail would orphan the
-		// retained marker, so protection covers the retained marker itself,
-		// its rewind target's full ancestor spine (journal integrity: a kept
-		// entry needs its parents), and the target's subtree (the restored
-		// conversation). When a retained marker sits inside an older tail,
-		// that older prune degrades to a marker scrub with nothing removed.
-		const protectedIds = new Set<string>();
-		const protectSubtree = (root: string): void => {
-			const queue = [root];
-			while (queue.length > 0) {
-				const id = queue.pop()!;
-				if (protectedIds.has(id)) continue;
-				protectedIds.add(id);
-				for (const child of this.#index.childrenOf(id)) queue.push(child.id);
-			}
-		};
-		for (const retained of markers.slice(markers.length - keep)) {
-			protectedIds.add(retained.id);
-			const details = retained.details as { undoOf?: string | null } | undefined;
-			const tip = details?.undoOf ?? null;
-			if (!tip || !this.#index.has(tip)) continue;
-			protectSubtree(tip);
-			for (let id = this.#index.get(tip)?.parentId ?? null; id; id = this.#index.get(id)?.parentId ?? null) {
-				if (protectedIds.has(id)) break;
-				protectedIds.add(id);
-			}
-		}
-
-		const doomed = new Set<string>();
-		const toScrub: BranchSummaryEntry[] = [];
-		for (const marker of markers.slice(0, markers.length - keep)) {
-			toScrub.push(marker);
-			const details = marker.details as { undoOf?: string | null } | undefined;
-			const stop = marker.parentId ?? null;
-			let id = details?.undoOf ?? null;
-			while (id && id !== stop && !reachable.has(id) && !protectedIds.has(id)) {
-				const entry = this.#index.get(id);
-				if (!entry) break;
-				doomed.add(id);
-				for (const child of this.#index.childrenOf(id)) {
-					if (!protectedIds.has(child.id)) doomed.add(child.id);
-				}
-				id = entry.parentId ?? null;
-			}
-			// Descendants of the chain (redo remnants, subagent forks off the
-			// dropped tail) are covered by childrenOf only one level deep;
-			// collect transitively, never crossing into protected subtrees.
-			const queue = [...doomed];
-			while (queue.length > 0) {
-				const current = queue.pop()!;
-				for (const child of this.#index.childrenOf(current)) {
-					if (!doomed.has(child.id) && !protectedIds.has(child.id)) {
-						doomed.add(child.id);
-						queue.push(child.id);
-					}
-				}
-			}
-		}
-		// Never remove anything on the active path (post-redo scenarios can
-		// make an old tail live again).
-		if (!apply) return { markers: toScrub.length, removed: doomed.size };
-
-		// The publish can still abort (a live owner appeared under the
-		// exclusive claim). Everything mutated below must be restorable, or
-		// this manager would later rewrite its pruned in-memory tree over
-		// the untouched journal and silently publish the prune anyway.
-		const entriesBeforePrune = this.#entries;
-		const detailsBeforeScrub = new Map<BranchSummaryEntry, unknown>();
-		for (const marker of toScrub) {
-			const details = marker.details as { steps?: number; rewoundAt?: string } | undefined;
-			detailsBeforeScrub.set(marker, marker.details);
-			marker.details = {
-				kind: "user-undo",
-				steps: details?.steps,
-				rewoundAt: details?.rewoundAt,
-				prunedAt: nowIso(),
-			};
-		}
-		this.#entries = this.#entries.filter(entry => !doomed.has(entry.id));
-		this.#index.rebuild(this.#entries);
-		// The publish rechecks ownership under the exclusive claim; if an
-		// owner appeared since the preflight, nothing lands on disk and the
-		// caller reports a skip instead of a prune.
-		this.#undoTailPruneActive = true;
-		const sessionFileForPrune = this.#sessionFile!;
-		let published = false;
-		let markerPlaced = false;
-		try {
-			await markUndoTailPruneInProgress(sessionFileForPrune);
-			markerPlaced = true;
-			published = await this.rewriteEntries();
-		} catch (error) {
-			// Pre-publication failures — marker creation I/O as well as a
-			// throwing publish (e.g. another writer took the journal lock
-			// mid-rewrite): nothing landed on disk, so restore the scrubbed
-			// markers and pruned in-memory tree and remove the marker (only
-			// if one was placed — a cleanup error must not mask the original
-			// failure) BEFORE rethrowing — otherwise a caller that catches
-			// the error could later flush or rewrite the mutated tree and
-			// silently commit the reported-as-failed prune, and a surviving
-			// marker names this still-running pid, blocking opens of the
-			// session for as long as this process lives.
-			this.#undoTailPruneActive = false;
-			for (const [marker, details] of detailsBeforeScrub) marker.details = details as typeof marker.details;
-			this.#entries = entriesBeforePrune;
-			this.#index.rebuild(this.#entries);
-			if (markerPlaced) {
-				// Same retry ladder as the committed path: a transient cleanup
-				// failure must not REPLACE the publication error (and a
-				// surviving marker names this live pid, refusing opens for as
-				// long as it lives) — so retry once, then best-effort, and
-				// always rethrow the ORIGINAL failure.
-				try {
-					await clearUndoTailPruneMarker(sessionFileForPrune);
-				} catch (cleanupError) {
-					logger.warn("Undo-tail prune failed and its marker could not be cleared.", {
-						sessionFile: sessionFileForPrune,
-						error: toError(cleanupError),
-					});
-					await clearUndoTailPruneMarker(sessionFileForPrune).catch(() => undefined);
-				}
-			}
-			throw error;
-		} finally {
-			this.#undoTailPruneActive = false;
-		}
-		if (published) {
-			// The prune is COMMITTED: a marker-cleanup failure must not
-			// misreport it as an error. Retry once; if the marker still
-			// cannot be cleared it names this live pid, so other opens stay
-			// refused (fail-closed) until the dead-pid sweep can remove it.
-			try {
-				await clearUndoTailPruneMarker(sessionFileForPrune);
-			} catch (error) {
-				logger.warn("Undo-tail prune published but its marker could not be cleared.", {
-					sessionFile: sessionFileForPrune,
-					error: toError(error),
-				});
-				await clearUndoTailPruneMarker(sessionFileForPrune).catch(() => undefined);
-			}
-			// #loadedJournalIdentity was captured under the publication
-			// lock, immediately after the atomic rename (see
-			// #runFencedAtomicRewrite): re-statting here instead would let a
-			// manager that waited out the marker append and close first, and
-			// its fresh identity would be accepted as the prune's baseline —
-			// letting the caller's mtime restore clobber that append.
-			return { markers: toScrub.length, removed: doomed.size, published: this.#loadedJournalIdentity };
-		}
-		// Aborted publish: restore the in-memory tree FIRST (nothing landed
-		// on disk, but a cleanup failure thrown from a finally would
-		// otherwise skip this and let a later rewrite resurrect the prune),
-		// then clear the marker — and let that failure propagate, since the
-		// surviving marker must fail opens closed until it is gone.
-		for (const [marker, details] of detailsBeforeScrub) marker.details = details as typeof marker.details;
-		this.#entries = entriesBeforePrune;
-		this.#index.rebuild(this.#entries);
-		await clearUndoTailPruneMarker(sessionFileForPrune);
-		return { markers: 0, removed: 0, skippedLive: true };
-	}
-
-	/**
 	 * Create a new session file containing only the path from root to `leafId`.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new spill manager waits for it before allocating ids or resolving
@@ -6993,14 +6782,9 @@ export class SessionManager {
 		}
 
 		// Durable owner claim BEFORE anything in memory switches and before
-		// the branch file becomes visible: the rewrite below publishes
-		// synchronously and the branched journal already carries its
-		// user-undo marker, so gc must see this pid on disk the moment the
-		// file appears, or a concurrent `omp gc --undo-tails --apply` could
-		// prune beneath this manager's retained tree and a later full
-		// rewrite resurrect the removed entries. A failed preclaim refuses
-		// the branch while the manager is still exactly on its source
-		// state — header, tree, index, and session file untouched.
+		// the branch file becomes visible. A failed preclaim refuses the branch
+		// while the manager is still exactly on its source state — header, tree,
+		// index, and session file untouched.
 		// FileSessionStorage only: a Memory/Indexed backend keeps the journal
 		// inside the storage, so a filesystem sidecar there would either
 		// throw on an absent virtual directory or litter an unrelated
@@ -7245,7 +7029,7 @@ export class SessionManager {
 			throw error;
 		} finally {
 			manager.#verbatimEntryLines = undefined;
-		}		}
+		}
 		return manager;
 	}
 
@@ -7326,7 +7110,8 @@ export class SessionManager {
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
 			launchSessionDir?: string;
-			noOwnerClaim?: boolean;		},
+			noOwnerClaim?: boolean;
+		},
 	): Promise<SessionManager> {
 		// Identity strictly before the read: a publish landing between the
 		// two would pair pre-prune content with a post-prune identity, and
@@ -7375,7 +7160,8 @@ export class SessionManager {
 				newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 			},
 			loadedIdentity,
-		);		return manager;
+		);
+		return manager;
 	}
 
 	/**

@@ -9,17 +9,14 @@ import {
 	setMqttConnectFactory,
 } from "@oh-my-pi/pi-coding-agent/irc/remote/mqtt";
 import type { HubAgentIdentity } from "@oh-my-pi/pi-coding-agent/irc/remote/client";
-import type {
-	HubClientFrame,
-	HubServerFrame,
-} from "@oh-my-pi/pi-coding-agent/irc/remote/protocol";
+import type { HubClientFrame, HubServerFrame } from "@oh-my-pi/pi-coding-agent/irc/remote/protocol";
 
 /**
  * Regression tests for the hub MQTT transport's long-lived-process decay:
  * request/delivery sinks must survive broker reconnects, a throwing handler
  * must produce a fast error reply (not a silent 120s hang), and presence must
- * be keyed by (agentId, pid) so a same-id peer's exit clear cannot wipe the
- * roster row of the process still running.
+ * be keyed by endpoint, with legacy (agentId, pid) retained rows remaining
+ * isolated while an older peer's resources drain during a rolling upgrade.
  */
 
 /** In-memory fake broker client: records publishes, replays injected frames. */
@@ -58,10 +55,7 @@ class FakeMqttClient implements MqttLikeClient {
 		return undefined;
 	}
 
-	async subscribeAsync(
-		topic: string | string[],
-		opts?: { qos?: number },
-	): Promise<unknown> {
+	async subscribeAsync(topic: string | string[], opts?: { qos?: number }): Promise<unknown> {
 		for (const entry of typeof topic === "string" ? [topic] : topic) {
 			this.subscribed.push({ topic: entry, qos: opts?.qos });
 		}
@@ -73,42 +67,30 @@ class FakeMqttClient implements MqttLikeClient {
 	on(event: "error", cb: (err: Error) => void): void;
 	on(
 		event: string,
-		cb:
-			| never
-			| ((topic: string, payload: Buffer) => void)
-			| (() => void)
-			| ((err: Error) => void),
+		cb: never | ((topic: string, payload: Buffer) => void) | (() => void) | ((err: Error) => void),
 	): void {
-		if (event === "message")
-			this.#messageHandlers.push(
-				cb as (topic: string, payload: Buffer) => void,
-			);
+		if (event === "message") this.#messageHandlers.push(cb as (topic: string, payload: Buffer) => void);
 		else if (event === "close") this.#closeHandlers.push(cb as () => void);
-		else if (event === "error")
-			this.#errorHandlers.push(cb as (err: Error) => void);
+		else if (event === "error") this.#errorHandlers.push(cb as (err: Error) => void);
 	}
 
 	/** Test-side injection: deliver a publish from the broker. */
 	deliver(topic: string, payload: string | Buffer): void {
-		const buffer =
-			typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-		for (const handler of [...this.#messageHandlers]) handler(topic, buffer);
+		const buffer = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+		for (const handler of this.#messageHandlers) handler(topic, buffer);
 	}
 
 	/** Test-side injection: broker dropped the connection. */
 	simulateClose(): void {
-		for (const handler of [...this.#closeHandlers]) handler();
+		for (const handler of this.#closeHandlers) handler();
 	}
 
 	/** Decoded frames this fake published on the area's frames topic. */
 	lastFrames(): (HubClientFrame | HubServerFrame)[] {
 		return this.published
-			.filter(
-				(entry) =>
-					entry.topic.startsWith("hub/") && entry.topic.endsWith("/frames"),
-			)
-			.flatMap((entry) => entry.payload.split("\n").filter(Boolean))
-			.map((line) => JSON.parse(line) as HubClientFrame | HubServerFrame);
+			.filter(entry => entry.topic.startsWith("hub/") && entry.topic.endsWith("/frames"))
+			.flatMap(entry => entry.payload.split("\n").filter(Boolean))
+			.map(line => JSON.parse(line) as HubClientFrame | HubServerFrame);
 	}
 }
 
@@ -119,7 +101,7 @@ const fakes: FakeMqttClient[] = [];
 let nextResult: MqttConnectResult | undefined;
 
 function installFactory(): void {
-	setMqttConnectFactory((args) => {
+	setMqttConnectFactory(args => {
 		if (nextResult !== undefined) {
 			const result = nextResult;
 			nextResult = undefined;
@@ -180,9 +162,7 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		fake.deliver(hubPresenceTopic("team", "Main", 200), JSON.stringify(peerB));
 		let roster = await client!.roster();
 		expect(roster).toHaveLength(2);
-		expect(new Set(roster.map((entry) => entry.pid))).toEqual(
-			new Set([100, 200]),
-		);
+		expect(new Set(roster.map(entry => entry.pid))).toEqual(new Set([100, 200]));
 
 		// Peer A exits cleanly: its empty-payload clear must remove ONLY its
 		// own row. On the agentId-keyed scheme this wiped peer B's row too.
@@ -199,30 +179,22 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		client!.close();
 	});
 
-	it("presence topics are per-process: same agentId, distinct pids, distinct slots", async () => {
-		expect(hubPresenceTopic("team", "Main", 100)).toBe(
-			"hub/team/presence/Main:100",
-		);
-		expect(hubPresenceTopic("team", "Main", 200)).toBe(
-			"hub/team/presence/Main:200",
-		);
-		// The single-level wildcard subscription still covers the pid-suffixed
-		// segment (no extra topic depth was introduced).
-		const me = identity({ agentId: "Main", pid: 4242 });
+	it("presence topics are per-session endpoint and remain one wildcard segment", async () => {
+		expect(hubPresenceTopic("team", "Main", 100)).toBe("hub/team/presence/Main:100");
+		expect(hubPresenceTopic("team", "Main", 200)).toBe("hub/team/presence/Main:200");
+		// The single-level wildcard covers both session and legacy numeric
+		// suffixes (no extra topic depth was introduced).
+		const me = identity({ agentId: "Main", pid: 4242, sessionId: "abc123" });
 		const client = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "team",
 			identity: me,
 		});
 		const fake = fakes[0]!;
-		expect(fake.subscribed.map((entry) => entry.topic)).toContain(
-			"hub/team/presence/+",
-		);
-		const own = fake.published.filter(
-			(entry) => entry.topic === "hub/team/presence/Main:4242",
-		);
+		expect(fake.subscribed.map(entry => entry.topic)).toContain("hub/team/presence/+");
+		const own = fake.published.filter(entry => entry.topic === "hub/team/presence/Main:abc123");
 		expect(own.length).toBeGreaterThan(0);
-		expect(own.every((entry) => entry.retain === true)).toBe(true);
+		expect(own.every(entry => entry.retain === true)).toBe(true);
 		client!.close();
 	});
 
@@ -257,7 +229,7 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		// Pre-fix behavior: the throw was swallowed into `answer = null` and
 		// NO reply frame was published — the requester hung for its full RPC
 		// timeout (120s by default). Now a fast error reply rides the frames topic.
-		const reply = fake.lastFrames().find((frame) => frame.type === "reply");
+		const reply = fake.lastFrames().find(frame => frame.type === "reply");
 		expect(reply).toBeDefined();
 		expect(reply).toMatchObject({ type: "reply", id: "rpc-1", from: "Main" });
 		const body = (reply as { msg?: { body?: string; replyTo?: string } }).msg;
@@ -282,7 +254,7 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		});
 		expect(first).not.toBeNull();
 		const deliveredBefore: string[] = [];
-		first!.onDelivery((msg) => deliveredBefore.push(msg.body));
+		first!.onDelivery(msg => deliveredBefore.push(msg.body));
 		first!.onRequest(() => ({
 			id: "old",
 			from: "Main",
@@ -306,7 +278,7 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		const delivered: string[] = [];
 		let handledFrom = "";
 		const answered = Promise.withResolvers<void>();
-		second!.onDelivery((msg) => delivered.push(msg.body));
+		second!.onDelivery(msg => delivered.push(msg.body));
 		second!.onRequest((msg, from) => {
 			handledFrom = from;
 			return {
@@ -322,8 +294,7 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		const published2 = fake2.publishAsync.bind(fake2);
 		fake2.publishAsync = async (topic, message, opts) => {
 			const result = await published2(topic, message, opts);
-			if (typeof message === "string" && message.includes('"reply"'))
-				answered.resolve();
+			if (typeof message === "string" && message.includes('"reply"')) answered.resolve();
 			return result;
 		};
 
@@ -343,13 +314,9 @@ describe("mqtt hub transport regression: sinks and presence lifecycle", () => {
 		);
 		await answered.promise;
 		expect(handledFrom).toBe("Peer");
-		const reply = fakes[1]!
-			.lastFrames()
-			.find((frame) => frame.type === "reply");
+		const reply = fakes[1]!.lastFrames().find(frame => frame.type === "reply");
 		expect(reply).toMatchObject({ type: "reply", id: "rpc-2", from: "Main" });
-		expect((reply as { msg?: { body?: string } }).msg?.body).toBe(
-			"fresh answer",
-		);
+		expect((reply as { msg?: { body?: string } }).msg?.body).toBe("fresh answer");
 		first!.close();
 		second!.close();
 	}, 10_000);

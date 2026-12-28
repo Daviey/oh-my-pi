@@ -31,22 +31,27 @@ function statusLine(mode: InteractiveMode, columns = 100): string {
 }
 
 describe("InteractiveMode todo HUD", () => {
-	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.
-	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	const extraModes: InteractiveMode[] = [];
 
-	beforeEach(() => {
-		({ mode, session } = harness);
-	});
-
+	// Registered BEFORE useModeHarness's own afterEach: same-scope hooks run in
+	// registration order, and the extra sessions must dispose while the harness
+	// temp dir still exists — after removal, the exit record's append cannot
+	// re-acquire the session file's lock and close() rethrows the failure.
 	afterEach(async () => {
 		vi.useRealTimers();
 		for (const extra of extraModes.splice(0)) {
 			extra.stop();
 			await extra.session.dispose();
 		}
+	});
+
+	// The compact todo follows the terminal's height: the shell runs on a terminal the tests resize.
+	const harness = useModeHarness({ eventBus: true, terminal: { columns: 120, rows: 24 } });
+
+	beforeEach(() => {
+		({ mode, session } = harness);
 	});
 
 	const render = () => todoRows(mode).join("\n");

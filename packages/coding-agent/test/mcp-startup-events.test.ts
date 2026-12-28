@@ -51,6 +51,27 @@ describe("MCP startup status", () => {
 		}
 	});
 
+	it("redacts network credentials without hiding connection failures", () => {
+		const message = format({
+			pendingServers: [],
+			connectedServers: [],
+			failedServers: [
+				{
+					serverName: "broken",
+					error: "fetch failed: ECONNREFUSED https://alice:secret-password@mcp.example.test/mcp?apiKey=query-secret&keep=1 Authorization: Bearer opaque-bearer-secret access_token=opaque-token-secret",
+				},
+			],
+		});
+
+		expect(message).toContain("ECONNREFUSED");
+		expect(message).toContain("mcp.example.test/mcp");
+		expect(message).toContain("apiKey=<redacted>");
+		expect(message).toContain("…");
+		for (const secret of ["secret-password", "query-secret", "opaque-bearer-secret", "opaque-token-secret"]) {
+			expect(message).not.toContain(secret);
+		}
+	});
+
 	it("shortens config sources when the home directory contains spaces", () => {
 		const homeDir = "/tmp/OMP User";
 		const moduleUrl = new URL("../src/mcp/startup-events.ts", import.meta.url).href;

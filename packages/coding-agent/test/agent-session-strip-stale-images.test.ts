@@ -1,13 +1,21 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import {
+	cfgCompactionAsyncEnabled,
+	cfgCompactionEnabled,
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 
 /**
  * Pins the per-turn auto recency-strip (compaction.stripStaleImages): after a
@@ -140,6 +148,32 @@ describe("AgentSession auto strip-stale-images", () => {
 		const reloaded = await SessionManager.open(sessionFile, tempDir.path());
 		const rebuilt = reloaded.buildSessionContext().messages as Array<{ role: string; content: unknown }>;
 		expect(userImages(rebuilt)).toEqual([0, 1]);
+	});
+
+	it("logs a stale-image pruning failure and still runs required threshold compaction", async () => {
+		vi.spyOn(SessionMaintenance.prototype, "dropImages").mockImplementation(async () => {
+			throw new Error("test simulated image pruning failure");
+		});
+		const warn = vi.spyOn(logger, "warn");
+		cfgCompactionEnabled.override(session.settings, true);
+		cfgCompactionAsyncEnabled.override(session.settings, false);
+		cfgCompactionMethodOrder.override(session.settings, ["soft"]);
+		cfgCompactionThresholdTokens.override(session.settings, 50);
+		const calls: string[] = [];
+		const compacted = Promise.withResolvers<void>();
+		vi.spyOn(SessionMaintenance.prototype, "runAutoCompaction").mockImplementation(async reason => {
+			calls.push(`compact:${reason}`);
+			compacted.resolve();
+			return { continuationScheduled: false };
+		});
+
+		turnEnds();
+		await session.waitForIdle();
+		await compacted.promise;
+		expect(calls).toContain("compact:threshold");
+		expect(warn).toHaveBeenCalledWith("Stale-image pruning failed; continuing with context maintenance", {
+			error: "test simulated image pruning failure",
+		});
 	});
 
 	it("is a no-op when only one image turn exists (nothing stale)", async () => {

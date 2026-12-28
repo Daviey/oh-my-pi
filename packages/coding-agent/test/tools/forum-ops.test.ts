@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import type { ForumFrame } from "../../src/irc/remote/protocol";
 import { executeForumPost, executeForumRead, ingestForumFrame, resetForumForTests } from "../../src/irc/messaging";
 
 describe("forum ops (agent-facing)", () => {
@@ -10,7 +9,9 @@ describe("forum ops (agent-facing)", () => {
 	it("read returns null-ish history (empty) for an untouched channel via ingest path", () => {
 		ingestForumFrame({ kind: "forum", channel: "triage", from: "a", body: "hello", ts: 1 });
 		expect(executeForumRead("other")).toEqual([]);
-		expect(executeForumRead("triage")).toEqual([{ kind: "forum", channel: "triage", from: "a", body: "hello", ts: 1 }]);
+		expect(executeForumRead("triage")).toEqual([
+			{ kind: "forum", channel: "triage", from: "a", body: "hello", ts: 1 },
+		]);
 	});
 
 	it("ingest buffers frames newest-last and caps at the ring limit", () => {

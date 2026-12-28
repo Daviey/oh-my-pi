@@ -178,15 +178,15 @@ Other omp sessions on this machine are reachable over the hub bus. Your id in cr
 
 ## Addressing scopes
 
-| Scope | Syntax | Reach |
-|-------|--------|-------|
-| Same project | `agent://<peerId>` | Sender's project namespace only — the default |
-| Cross-project | `agent://project:<ns>:<peerId>` | One specific project namespace |
-| Cross-project broadcast | `agent://project:<ns>:all` | Every peer in one project namespace |
-| Machine-wide | `agent://system:<peerId>` | Every hub peer with that id, all projects |
-| Machine-wide broadcast | `agent://system:all` | Every hub peer, all agents, all projects |
-| Exact process | `agent://pid:<pid>:<peerId>` | One specific process (disambiguates same-id peers) |
-| Exact session | `agent://session:<sessionId>[:<peerId>]` | One session run — stable across restarts, machine-wide |
+|Scope|Syntax|Reach|
+|---|---|---|
+|Same project|`agent://<peerId>`|Sender's project namespace only — the default|
+|Cross-project|`agent://project:<ns>:<peerId>`|One specific project namespace|
+|Cross-project broadcast|`agent://project:<ns>:all`|Every peer in one project namespace|
+|Machine-wide|`agent://system:<peerId>`|Every hub peer with that id, all projects|
+|Machine-wide broadcast|`agent://system:all`|Every hub peer, all agents, all projects|
+|Exact process|`agent://pid:<pid>:<peerId>`|One specific process (disambiguates same-id peers)|
+|Exact session|`agent://session:<sessionId>[:<peerId>]`|One session run — stable across restarts, machine-wide|
 
 ## Identity: read `agent://peers` first
 
@@ -224,8 +224,6 @@ Bare ids stay within your project — that's the common case. Use `system:` or `
 - **Receive**: incoming peer messages inject into your conversation like subagent messages; an active wait surfaces them immediately. Reply via the same path — answering peers is part of the contract, even a one-line ack.
 - **Roster**: `read agent://peers` returns the live roster (own namespace + peers with status/pid/sessionId/specialism). Use it to discover who else is working, to resolve `<ns>`/`<sessionId>` for targeting, and before starting overlapping work — and to offer help or hand off instead of duplicating.
 - **When to use**: cross-session coordination (shared checkout, deploy handoff, asking a session on another repo for state), long-running work handoff, or when a task naturally belongs to another project's context. Do NOT use it for what a subagent or tool in this session can do.
-
-
 {% endif %}
 
 {% if "task" in tools %}

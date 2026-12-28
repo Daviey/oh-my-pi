@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP forwarded prompts now redact URL userinfo and common API key formats consistently before they reach the upstream model.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

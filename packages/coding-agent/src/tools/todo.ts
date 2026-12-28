@@ -91,7 +91,12 @@ function findPhaseByName(phases: TodoPhase[], name: string): TodoPhase | undefin
 }
 
 function cloneTask(task: TodoItem): TodoItem {
-	return { content: task.content, status: task.status };
+	return {
+		content: task.content,
+		status: task.status,
+		...(task.details !== undefined ? { details: task.details } : {}),
+		...(task.notes !== undefined ? { notes: [...task.notes] } : {}),
+	};
 }
 
 function clonePhases(phases: TodoPhase[]): TodoPhase[] {
@@ -261,7 +266,9 @@ export function todoPhasesEqual(a: TodoPhase[], b: TodoPhase[]): boolean {
 					!!otherTask &&
 					task.content === otherTask.content &&
 					task.status === otherTask.status &&
-					task.blocker === otherTask.blocker
+					task.details === otherTask.details &&
+					task.notes?.length === otherTask.notes?.length &&
+					(task.notes ?? []).every((note, k) => note === otherTask.notes?.[k])
 				);
 			});
 		})

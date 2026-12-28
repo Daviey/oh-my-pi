@@ -3,8 +3,8 @@
  * over a per-user unix socket. Only same-uid peers may connect (enforced by
  * the broker via SO_PEERCRED plus 0600 socket permissions); there is no TCP.
  */
-import type { AgentStatus } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { AgentStatus } from "../../registry/agent-hub-types";
+import type { IrcMessage } from "../irc-types";
 
 /** Broker idle grace env (ms without a connected peer before the daemon exits). */
 export const HUB_IDLE_GRACE_ENV = "OMP_HUB_IDLE_GRACE_MS";
@@ -44,8 +44,9 @@ export interface HubRosterEntry {
 	pid: number;
 	sessionFile?: string;
 	/** Leaf id of the registered session (basename suffix of sessionFile).
-	 *  Lets senders address a specific RUN of an agent id — stable across
-	 *  process restarts, unlike pid. Absent on legacy peers. */
+	/** Session identifier: stable across process restarts when supplied by the
+	 *  agent runtime. MQTT peers without one use a process UUID, valid only for
+	 *  that process's lifetime. Absent on legacy peers. */
 	sessionId?: string;
 	/** Current-work gist (one bounded line, executor-maintained). Dynamic —
 	 *  refreshed via status frames; absent when idle. */
@@ -53,16 +54,17 @@ export interface HubRosterEntry {
 	/** Static role tag: spawn-time task name ("SecurityReviewer") or project
 	 *  context for main agents. Set at registration, never auto-updated. */
 	specialism?: string;
-	/** Self-organized election role: "leader" holds the claim lease,
-	 *  "middle" is a leader-assigned relay slot, everyone else (including
-	 *  never-claiming agents) is "member". Absent on pre-election peers. */
+	/** Self-organized election role: "leader" coordinates board snapshot
+	 *  broadcasts, "middle" holds a coordination slot, everyone else
+	 *  (including never-claiming agents) is "member". Absent on pre-election peers. */
 	role?: "leader" | "middle" | "member";
 	/** Epoch-ms presence stamp from the peer's latest heartbeat. */
 	lastSeen?: number;
 }
 /** A specific cross-project recipient: explicit namespace, or the sender's own when omitted.
- *  `pid` narrows same-id registrations (several sessions share (project, Main)) to one process.
- *  `sessionId` anchors to a specific run of that agent id (stable across restarts). */
+ *  `pid` narrows same-id registrations on the host-local unix broker; MQTT rejects
+ *  PID-only targets because process ids are not unique across hosts.
+ *  `sessionId` anchors to a specific endpoint or stable session identity. */
 export interface HubTarget {
 	project?: string;
 	agentId: string;
@@ -98,7 +100,6 @@ export function assertValidForumChannel(channel: string): void {
 	if (!FORUM_CHANNEL_PATTERN.test(channel)) throw new Error(`invalid forum channel: ${JSON.stringify(channel)}`);
 }
 
-
 /** Client → broker frames. */
 export type HubClientFrame =
 	| {
@@ -122,14 +123,31 @@ export type HubClientFrame =
 	/** RPC: transmit `msg` to matching peers and await a correlated reply.
 	 *  `id` is the request correlation id (distinct from any IrcMessage id);
 	 *  answers come back as `reply` frames carrying the same id. */
-	| { type: "request"; id: string; msg: IrcMessage; targets: HubTarget[]; timeoutMs?: number; fromProject?: string; urgent?: boolean }
+	| {
+			type: "request";
+			id: string;
+			msg: IrcMessage;
+			targets: HubTarget[];
+			timeoutMs?: number;
+			fromProject?: string;
+			urgent?: boolean;
+	  }
 	| { type: "ping" }
 	/** Election: a leader's broadcast claim over the area. `claimedAt`
-	 *  breaks pure-deadline ties (see election.ts); `middles` is the
-	 *  leader's current relay-slot assignment (additive, optional). `from`
+	 *  breaks pure-deadline ties (see election.ts); `middles` lists the
+	 *  current coordination slots (additive, optional). `from`
 	 *  is stamped by MQTT senders (no broker to annotate); the unix
 	 *  broker overwrites it with the conn's first agent id. */
-	| { type: "leaderClaim"; leaderSessionId: string; leaseUntil: number; claimedAt: number; middles?: string[]; from?: string; sentTs?: number; brokerTs?: number }
+	| {
+			type: "leaderClaim";
+			leaderSessionId: string;
+			leaseUntil: number;
+			claimedAt: number;
+			middles?: string[];
+			from?: string;
+			sentTs?: number;
+			brokerTs?: number;
+	  }
 	/** Election: graceful abdication — the current leader broadcasts on
 	 *  clean shutdown so followers contest the open seat after
 	 *  claimDelayMs instead of waiting out the lease. Additive. */
@@ -161,7 +179,16 @@ export type HubServerFrame =
 	 *  MQTT): a leader's claim with its lease and relay slots, and the
 	 *  presence heartbeat peers fold into roster rows. `from` identifies
 	 *  the sending connection's first agent id, mirroring request relay. */
-	| { type: "leaderClaim"; leaderSessionId: string; leaseUntil: number; claimedAt: number; middles?: string[]; from?: string; sentTs?: number; brokerTs?: number }
+	| {
+			type: "leaderClaim";
+			leaderSessionId: string;
+			leaseUntil: number;
+			claimedAt: number;
+			middles?: string[];
+			from?: string;
+			sentTs?: number;
+			brokerTs?: number;
+	  }
 	| { type: "leaderAbdicate"; leaderSessionId: string; from?: string; sentTs?: number; brokerTs?: number }
 	| { type: "heartbeat"; lastSeen: number; from?: string; sentTs?: number }
 	| { type: "error"; message: string; code?: "unsupported-version" }
@@ -177,7 +204,10 @@ export type HubElectionServerFrame = Extract<HubServerFrame, { type: "leaderClai
  *  exactly; `project` (when set) narrows to that namespace and `pid` (when
  *  set) narrows same-id registrations to one process. Shared by the unix
  *  broker's fan-out and the mqtt client's receive-side self-addressing. */
-export function hubTargetMatches(target: HubTarget, entry: { agentId: string; project: string; pid: number; sessionId?: string }): boolean {
+export function hubTargetMatches(
+	target: HubTarget,
+	entry: { agentId: string; project: string; pid: number; sessionId?: string },
+): boolean {
 	if (target.agentId !== entry.agentId) return false;
 	if (target.project !== undefined && target.project !== entry.project) return false;
 	if (typeof target.pid === "number" && entry.pid !== target.pid) return false;
@@ -190,7 +220,10 @@ export function hubTargetMatches(target: HubTarget, entry: { agentId: string; pr
  *  recipient an unambiguous reply address (`session:<id>`); without it a
  *  cross-project reply degrades to an ambiguous id or a self-delivery
  *  error. Additive wire field — pre-session peers ignore it. */
-export function stampSenderSession<T extends { fromSessionId?: string }>(msg: T, identity: { sessionId?: string } | undefined): T {
+export function stampSenderSession<T extends { fromSessionId?: string }>(
+	msg: T,
+	identity: { sessionId?: string } | undefined,
+): T {
 	const sessionId = identity?.sessionId;
 	return typeof sessionId === "string" && sessionId && !msg.fromSessionId ? { ...msg, fromSessionId: sessionId } : msg;
 }

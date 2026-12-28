@@ -1,6 +1,7 @@
 import type { BodyInit } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { fetchExaTools } from "@oh-my-pi/pi-coding-agent/exa/mcp-client";
 import { callMCP } from "@oh-my-pi/pi-coding-agent/mcp/json-rpc";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -122,6 +123,63 @@ describe("callMCP", () => {
 		});
 		expect(capturedRequest?.signal).toBe(signal);
 		expect(response.result).toEqual({ ok: true });
+	});
+
+	it("redacts credential-shaped HTTP error text while preserving connection diagnostics", async () => {
+		const requestUrl = "https://alice:secret-password@mcp.example.test/mcp?apiKey=query-secret&keep=1";
+		const original = new Error(
+			`fetch failed: ECONNREFUSED ${requestUrl} Authorization: Bearer opaque-bearer-secret access_token=opaque-token-secret`,
+		);
+		const fetchMock: FetchImpl = async () => {
+			throw original;
+		};
+
+		const thrown = await callMCP(requestUrl, "tools/list", undefined, { fetch: fetchMock }).catch(
+			(error: unknown) => error,
+		);
+		expect(thrown).toBe(original);
+		const message = (thrown as Error).message;
+		expect(message).toContain("ECONNREFUSED");
+		expect(message).toContain("mcp.example.test/mcp");
+		expect(message).toContain("keep=1");
+		expect(message).toContain("Bearer <redacted>");
+		expect(message).toContain("access_token=<redacted>");
+		for (const secret of ["secret-password", "query-secret", "opaque-bearer-secret", "opaque-token-secret"]) {
+			expect(message).not.toContain(secret);
+		}
+	});
+
+	it("redacts credentials in generic response-body and parse diagnostics", async () => {
+		const log = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const requestUrl = "https://alice:secret-password@mcp.example.test/mcp?apiKey=query-secret&keep=1";
+		const body = `upstream failed ${requestUrl} Authorization: Bearer opaque-bearer-secret access_token=opaque-token-secret`;
+		const fetchMock: FetchImpl = async () => new Response(body);
+
+		await expect(callMCP(requestUrl, "tools/list", undefined, { fetch: fetchMock })).rejects.toBeInstanceOf(
+			SyntaxError,
+		);
+
+		const diagnostic = log.mock.calls.find(([message]) => message === "Failed to parse MCP response");
+		expect(diagnostic).toBeDefined();
+		const rendered = JSON.stringify(diagnostic);
+		expect(rendered).toContain("upstream failed");
+		expect(rendered).toContain("keep=1");
+		expect(rendered).toContain("Bearer <redacted>");
+		expect(rendered).toContain("access_token=<redacted>");
+		for (const secret of ["secret-password", "query-secret", "opaque-bearer-secret", "opaque-token-secret"]) {
+			expect(rendered).not.toContain(secret);
+		}
+	});
+
+	it("preserves AbortError identity and text", async () => {
+		const abort = new DOMException("caller cancelled Bearer opaque-bearer-secret", "AbortError");
+		const fetchMock: FetchImpl = async () => {
+			throw abort;
+		};
+
+		const thrown = await callMCP(url, "tools/list", undefined, { fetch: fetchMock }).catch((error: unknown) => error);
+		expect(thrown).toBe(abort);
+		expect(thrown).toMatchObject({ name: "AbortError", message: "caller cancelled Bearer opaque-bearer-secret" });
 	});
 
 	it("lets callers classify HTTP errors using the response body", async () => {

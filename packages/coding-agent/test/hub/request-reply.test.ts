@@ -11,7 +11,7 @@ import {
 	type MqttConnectArgs,
 	type MqttLikeClient,
 } from "@oh-my-pi/pi-coding-agent/irc/remote/mqtt";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 
 function tmpSocketPath(): string {
 	return path.join(fs.mkdtempSync(path.join(os.tmpdir(), "hub-rpc-")), "hub.sock");
@@ -53,18 +53,29 @@ describe("hub request/reply (unix broker)", () => {
 			spawn: () => {},
 		});
 		expect(requester).not.toBeNull();
-		const peerA = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
-		const peerB = await HubClient.connect({ socketPath, identity: identity("b", hubProjectNamespace("/p")), spawn: () => {} });
+		const peerA = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const peerB = await HubClient.connect({
+			socketPath,
+			identity: identity("b", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(peerA).not.toBeNull();
 		expect(peerB).not.toBeNull();
-		const targets = [{ project: hubProjectNamespace("/p"), agentId: "a" }, { project: hubProjectNamespace("/p"), agentId: "b" }];
+		const targets = [
+			{ project: hubProjectNamespace("/p"), agentId: "a" },
+			{ project: hubProjectNamespace("/p"), agentId: "b" },
+		];
 		peerA!.onRequest(() => msg("a", "asker", "from-a"));
 		peerB!.onRequest(() => msg("b", "asker", "from-b"));
 
 		const result = await requester!.request(msg("asker", "all", "ping"), targets, 5_000);
 		expect(result).not.toBeNull();
 		expect(["from-a", "from-b"]).toContain(result!.msg.body);
-		expect([ "a", "b"]).toContain(result!.from);
+		expect(["a", "b"]).toContain(result!.from);
 
 		requester!.close();
 		peerA!.close();
@@ -80,10 +91,18 @@ describe("hub request/reply (unix broker)", () => {
 		});
 		expect(requester).not.toBeNull();
 		// Matching peer registers NO handler → declines silently.
-		const peer = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
+		const peer = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(peer).not.toBeNull();
 
-		const result = await requester!.request(msg("asker", "a", "ping"), [{ project: hubProjectNamespace("/p"), agentId: "a" }], 200);
+		const result = await requester!.request(
+			msg("asker", "a", "ping"),
+			[{ project: hubProjectNamespace("/p"), agentId: "a" }],
+			200,
+		);
 		expect(result).toBeNull();
 
 		requester!.close();
@@ -99,7 +118,11 @@ describe("hub request/reply (unix broker)", () => {
 		});
 		expect(requester).not.toBeNull();
 
-		const result = await requester!.request(msg("asker", "ghost", "ping"), [{ project: hubProjectNamespace("/q"), agentId: "ghost" }], 300);
+		const result = await requester!.request(
+			msg("asker", "ghost", "ping"),
+			[{ project: hubProjectNamespace("/q"), agentId: "ghost" }],
+			300,
+		);
 		expect(result).toBeNull();
 
 		requester!.close();
@@ -112,8 +135,16 @@ describe("hub request/reply (unix broker)", () => {
 			identity: identity("asker", hubProjectNamespace("/p")),
 			spawn: () => {},
 		});
-		const decliner = await HubClient.connect({ socketPath, identity: identity("decline", hubProjectNamespace("/p")), spawn: () => {} });
-		const answerer = await HubClient.connect({ socketPath, identity: identity("answer", hubProjectNamespace("/p")), spawn: () => {} });
+		const decliner = await HubClient.connect({
+			socketPath,
+			identity: identity("decline", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const answerer = await HubClient.connect({
+			socketPath,
+			identity: identity("answer", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(requester).not.toBeNull();
 		expect(decliner).not.toBeNull();
 		expect(answerer).not.toBeNull();
@@ -169,9 +200,9 @@ describe("hub request/reply (mqtt transport)", () => {
 		}
 		inject(topic: string, payload: string | Buffer): void {
 			const buffer = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-			for (const handler of [...this.#messageHandlers]) handler(topic, buffer);
+			for (const handler of this.#messageHandlers) handler(topic, buffer);
 		}
-		frames(): (Record<string, unknown>)[ ] {
+		frames(): Record<string, unknown>[] {
 			return this.published
 				.filter(entry => entry.topic === hubFramesTopic("team"))
 				.flatMap(entry => entry.payload.split("\n").filter(Boolean))
@@ -187,7 +218,7 @@ describe("hub request/reply (mqtt transport)", () => {
 		});
 	}
 
-	async function connect(agentId: string, pid: number): Promise<MqttHubClient> {
+	async function connect(agentId: string): Promise<MqttHubClient> {
 		const client = await MqttHubClient.connect({
 			url: "mqtt://user:pass@localhost",
 			area: "team",
@@ -199,14 +230,17 @@ describe("hub request/reply (mqtt transport)", () => {
 
 	it("request and reply traverse hub/<area>/frames, correlated by id", async () => {
 		installFactory();
-		const pidSeq = (pid => () => ++pid)(100);
 		process.env.OMP_HUB_MQTT_USERNAME = "user";
-		const asker = await connect("asker", pidSeq());
-		const answerer = await connect("answer", pidSeq());
+		const asker = await connect("asker");
+		const answerer = await connect("answer");
 		answerer.onRequest((_m, from) => ({ id: "r1", from, to: "asker", body: "mqtt-reply", ts: Date.now() }));
 
 		const targets = [{ project: "proj", agentId: "answer" }];
-		const result = await asker.request({ id: "q1", from: "asker", to: "answer", body: "mqtt-ping", ts: Date.now() }, targets, 2_000);
+		const result = await asker.request(
+			{ id: "q1", from: "asker", to: "answer", body: "mqtt-ping", ts: Date.now() },
+			targets,
+			2_000,
+		);
 		expect(result).not.toBeNull();
 		expect(result!.from).toBe("answer");
 		expect(result!.msg.body).toBe("mqtt-reply");
@@ -233,7 +267,8 @@ describe("hub request/reply (async + error handlers)", () => {
 		// Handler contract is shared, so exercise it through a tiny fake
 		// HubClientLike-free harness: the unix tests above cover transport
 		// wiring; here we pin the handler type shape.
-		const handler: HubRequestHandler = async (m, from) => (m.body === "boom" ? null : { id: "x", from, to: m.from, body: "ok", ts: 0 });
+		const handler: HubRequestHandler = async (m, from) =>
+			m.body === "boom" ? null : { id: "x", from, to: m.from, body: "ok", ts: 0 };
 		expect((await handler({ id: "1", from: "a", to: "b", body: "hi", ts: 0 }, "b"))?.body).toBe("ok");
 		expect(await handler({ id: "1", from: "a", to: "b", body: "boom", ts: 0 }, "b")).toBeNull();
 	});

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A stdin watchdog now diagnoses stalled terminal input and tests show queued events can bypass a blocked raw parser route instead of irrecoverably losing input.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

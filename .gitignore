@@ -34,6 +34,8 @@ target/
 *.bun-build
 .DS_Store
 
+packages/coding-agent/src/export/html/tool-views.generated.js
+/python/
 # Logs & profiling
 *.log
 tui-debug.log

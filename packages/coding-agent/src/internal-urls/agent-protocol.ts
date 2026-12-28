@@ -455,11 +455,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const rawHost0 = url.rawHost || url.hostname;
 		const pid = cfgTaskCrossInstance.get(session.settings) ? pidTarget(url) : undefined;
-		const named = pid
-			? pid.local
-				? (pid.address.id ?? MAIN_AGENT_ID)
-				: formatPeerAddress(pid.address)
-			: rawHost0;
+		const named = pid ? (pid.local ? (pid.address.id ?? MAIN_AGENT_ID) : formatPeerAddress(pid.address)) : rawHost0;
 		if (!named) throw new Error("agent:// URL requires a recipient: agent://<id>");
 		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
 		const [field] = segments;
@@ -503,10 +499,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			}
 			const result = await executeBoardOp(
 				{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
-				{ op: opRaw, title: url.searchParams?.get("title") ?? undefined, itemId: url.searchParams?.get("id") ?? undefined },
+				{
+					op: opRaw,
+					title: url.searchParams?.get("title") ?? undefined,
+					itemId: url.searchParams?.get("id") ?? undefined,
+				},
 			);
 			return {
-				content: [{ type: "text", text: result.content.find(item => item.type === "text")?.text ?? "Board op failed." }],
+				content: [
+					{ type: "text", text: result.content.find(item => item.type === "text")?.text ?? "Board op failed." },
+				],
 				details: { message: result.details },
 				isError: result.isError,
 			};
@@ -521,7 +523,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				{ channel, message: content, ...(replyToFrame ? { inReplyTo: decodeURIComponent(replyToFrame) } : {}) },
 			);
 			return {
-				content: [{ type: "text", text: result.content.find(item => item.type === "text")?.text ?? "Forum post failed." }],
+				content: [
+					{ type: "text", text: result.content.find(item => item.type === "text")?.text ?? "Forum post failed." },
+				],
 				details: { message: result.details },
 				isError: result.isError,
 			};
@@ -611,7 +615,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				forums.length === 0
 					? "(no forum channels seen yet — post to create one)"
 					: forums
-							.map(f => `${f.channel}  ${f.messages} msgs  last ${new Date(f.lastActivity).toISOString()}  [${f.participants.join(", ")}]`)
+							.map(
+								f =>
+									`${f.channel}  ${f.messages} msgs  last ${new Date(f.lastActivity).toISOString()}  [${f.participants.join(", ")}]`,
+							)
 							.join("\n");
 			return {
 				url: url.toString(),
@@ -667,7 +674,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				};
 			}
 			if (crossInstanceEnabled(context)) return this.#resolvePeers(url);
-			throw new Error("agent://peers: hub unavailable (disabled or disconnected). If you have a known-good pid from an earlier roster dump, agent://pid:<pid>:<peerId> works; otherwise retry agent://peers when the hub returns.");
+			throw new Error(
+				"agent://peers: hub unavailable (disabled or disconnected). If you have a known-good pid from an earlier roster dump, agent://pid:<pid>:<peerId> works; otherwise retry agent://peers when the hub returns.",
+			);
 		}
 		if (!outputId) {
 			throw new Error("agent:// URL requires an output ID: agent://<id>");

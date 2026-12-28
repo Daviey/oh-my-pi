@@ -305,7 +305,7 @@ describe("AgentSession retry recovery", () => {
 		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
 			rewriteStarted.resolve();
 			await resumeRewrite.promise;
-			await rewriteEntries();
+			return await rewriteEntries();
 		});
 		const recoveringPrompt = session.prompt("Recover, then get interrupted while the recovery is recorded");
 		await rewriteStarted.promise;

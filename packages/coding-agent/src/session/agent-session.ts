@@ -122,7 +122,6 @@ import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-m
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
-import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import {
 	$env,
 	escapeXmlText,
@@ -138,7 +137,6 @@ import {
 	prompt,
 	sanitizeText,
 	Snowflake,
-	sanitizeText,
 	stringProperty,
 	toError,
 	untilAborted,
@@ -148,7 +146,7 @@ import {
 	withFileLock,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { COLLAB_PROMPT_MESSAGE_TYPE, flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
@@ -210,7 +208,13 @@ import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseAgentHandles } from "../eval/agent-bridge";
-import { cfgHubArea, cfgHubRemoteUrl, cfgHubSystemScopeEnabled, cfgHubSystemScopeSocketPath, cfgHubTransport } from "../hub/settings";
+import {
+	cfgHubArea,
+	cfgHubRemoteUrl,
+	cfgHubSystemScopeEnabled,
+	cfgHubSystemScopeSocketPath,
+	cfgHubTransport,
+} from "../hub/settings";
 import { configureHub, ensureHubClient, setMainIdentityOverrides } from "../irc/remote/hub-manager";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
@@ -355,7 +359,6 @@ import {
 	revokeComputerControlForOwner,
 } from "../tools/computer/owner-state";
 import { isAutoQaEnabled } from "../tools/report-tool-issue";
-import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render";
 import {
 	buildResolveReminderMessage,
 	buildResolveUnsatisfiedNotice,
@@ -367,7 +370,7 @@ import {
 import { toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
 import { supportsExternalThinking } from "../tools/think";
-import { getLatestTodoPhasesFromEntries, todoPhasesEqual, USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
@@ -591,7 +594,6 @@ import {
 	refusalReportFileName,
 } from "./provider-refusal";
 import {
-	IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
@@ -684,7 +686,6 @@ import {
 	copySessionArtifacts,
 	extractSessionInit,
 	type SessionClaimHandle,
-	SessionFileLockError,
 	SessionManager,
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
@@ -1983,6 +1984,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #cacheWarmer: CacheWarmer | undefined;
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
+	/** Every model-context adoption starts a new cache-key epoch, even when entries share object identity. */
+	#promptCacheHistoryRevision = 0;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
@@ -2603,7 +2606,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// deferred wake runs no turn, so observing it would capture the next
 		// turn's yield/output and relay it as this wake's reply.
 		let observation: TurnObservation | undefined;
-		let finishObservation: ((error?: unknown) => void | Promise<void>) | undefined;
 		// Main-agent sessions have no executor wake relay (attachIrcWakeTurnMonitor
 		// is subagent-only), so remote requesters (agent://request peers, hub RPC
 		// frames) would wake this turn and never hear back. Arm the main wake
@@ -2994,7 +2996,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setMainIdentityOverrides({ sessionId: this.sessionManager.getSessionId() });
 			void ensureHubClient().catch(() => {});
 		}
-		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
@@ -4229,7 +4230,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
-
 
 	/** Bus-global hub RPC handler bound by this session's constructor (main
 	 *  sessions only — see the constructor's gating comment); null on subagents. */
@@ -8051,6 +8051,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A copy: `/clear` truncates the live array in place, which an alias would follow.
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
+		const armHistoryRevision = this.#promptCacheHistoryRevision;
 		const warmingOnPayload =
 			options.onPayload && this.#prefixEpochGuardUpstream.has(options.onPayload)
 				? this.#wrapPrefixEpochGuard(model, this.#prefixEpochGuardUpstream.get(options.onPayload), "fork")
@@ -8063,7 +8064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		const armShape = this.#promptCacheShape(model);
 		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
-			this.#promptCacheChange(armShape, armMessages, armRevision),
+			this.#promptCacheChange(armShape, armMessages, armRevision, armHistoryRevision),
 		);
 		this.#promptCacheDispatch.set(context, dispatched);
 	}
@@ -8086,6 +8087,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		arm: PromptCacheShape,
 		armMessages: readonly AgentMessage[],
 		armRevision: number,
+		armHistoryRevision: number,
 	): PromptCacheChange | undefined {
 		const next = this.#promptCacheShape(this.model);
 		if (next.model !== arm.model) return { kind: "model", from: arm.modelName, to: next.modelName };
@@ -8095,6 +8097,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (next.tools !== arm.tools) return { kind: "tools" };
 		if (next.systemPrompt !== arm.systemPrompt) return { kind: "system-prompt" };
 		if (next.retention !== arm.retention) return { kind: "retention" };
+		if (this.#promptCacheHistoryRevision !== armHistoryRevision) return { kind: "history" };
 		// The armed request must still be a prefix of the live messages by
 		// entry identity: appends are fine (tool results mid-run), but a
 		// rewrite, shallow array copy with new objects, compaction, branch,
@@ -10674,6 +10677,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
+		this.#promptCacheHistoryRevision++;
 		this.agent.replaceMessages(messages);
 	}
 
@@ -11087,39 +11091,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *     `#checkpointState` so the next `rewind` call can complete the
 	 *     checkpoint instead of failing with "No active checkpoint".
 	 */
-	/**
-	 * Rebuild TTSR injection records from the active branch: a rollback can
-	 * strand records for rules whose ttsr_injection entries went off-branch
-	 * (repeatMode "once" would then never fire again in this process while a
-	 * reload of the same branch would allow them).
-	 */
-	/**
-	 * The plan-reference delivery flag must mirror the active branch: an
-	 * undo/redo that removes or restores the delivered `plan-mode-reference`
-	 * message has to flip it too, or the next prompt would skip re-injecting
-	 * the approved plan (or re-inject a duplicate of) it.
-	 */
-	#reconcilePlanReference(): void {
-		// Only the context-visible region counts: a reference older than the
-		// latest /clear or compaction boundary is excluded from the rebuilt
-		// model context (session-context.ts), so it must not mark the plan
-		// as delivered either.
-		const branch = this.sessionManager.getBranch();
-		let contextStart = 0;
-		for (let i = 0; i < branch.length; i++) {
-			const entry = branch[i];
-			if (entry && (entry.type === "reset_boundary" || entry.type === "compaction")) contextStart = i + 1;
-		}
-		this.#planReferenceSent = branch.slice(contextStart).some(
-			entry =>
-				// Custom messages persist as `custom_message` journal entries
-				// carrying customType directly (there is no message-role
-				// "custom" entry on a reloaded journal), so both shapes are
-				// recognized here.
-				(entry.type === "custom_message" && entry.customType === "plan-mode-reference") ||
-				(entry.type === "message" &&
-					entry.message.role === "custom" &&
-					entry.message.customType === "plan-mode-reference"),
+	/** The delivered plan-reference flag must match the rebuilt model context. */
+	#reconcilePlanReference(messages: readonly AgentMessage[]): void {
+		this.#planReferenceSent = messages.some(
+			message => message.role === "custom" && message.customType === "plan-mode-reference",
 		);
 	}
 
@@ -17137,580 +17112,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingRewindReport = undefined;
 	}
 
-	/** Operator-facing context rollback: `/undo [steps]`. */
-	/**
-	 * Re-record the live model/thinking/tier controls on the rewound branch.
-	 * Rollback drops control-change entries that lived in the discarded tail,
-	 * but the operator's live controls survive the rollback (same contract as
-	 * todos): without re-recording, the branch would describe the old controls
-	 * while turns run under the new ones, and a reload would silently resume
-	 * the old model. Entries land after the undo marker; userRedo tolerates
-	 * control entries between the marker and the leaf for exactly this reason.
-	 */
-	#rejournalControlEntries(liveRole: string = "default"): void {
-		const branchModels: Record<string, string> = {};
-		let lastModelRole: string | undefined;
-		let branchThinkingLevel: string | undefined;
-		let branchThinkingConfigured: string | undefined;
-		let branchTier: string | undefined;
-		let sawTierEntry = false;
-		for (const entry of this.sessionManager.getBranch()) {
-			if (entry.type === "model_change") {
-				if (entry.model) {
-					const role = entry.role ?? "default";
-					branchModels[role] = entry.model;
-					lastModelRole = role;
-				}
-			} else if (entry.type === "thinking_level_change") {
-				branchThinkingLevel = entry.thinkingLevel ?? "off";
-				branchThinkingConfigured = entry.configured ?? entry.thinkingLevel ?? "off";
-			} else if (entry.type === "service_tier_change") {
-				sawTierEntry = true;
-				branchTier = JSON.stringify(entry.serviceTier ?? null);
-			}
-		}
-		const live = this.model;
-		if (live) {
-			const liveModel = `${live.provider}/${live.id}`;
-			// Re-journal when the live role's recorded model differs (the
-			// concrete model changed under this role) or when the branch's
-			// last role is not the live role (a same-model role switch would
-			// otherwise reload as default and break role-keyed fallbacks).
-			if (branchModels[liveRole] !== liveModel || lastModelRole !== liveRole) {
-				this.sessionManager.appendModelChange(liveModel, liveRole);
-			}
-		}
-		const liveThinking = this.thinkingLevel;
-		// Compare the configured selector too: `medium` vs `auto` resolving to
-		// medium differ in what a reload should restore even at equal levels.
-		if (
-			liveThinking !== undefined &&
-			(liveThinking !== branchThinkingLevel || this.configuredThinkingLevel() !== branchThinkingConfigured)
-		) {
-			this.sessionManager.appendThinkingLevelChange(liveThinking, this.configuredThinkingLevel());
-		}
-		// Tier clears are durable state: a null live entry must still
-		// overwrite a non-null branch value, so compare null-normalized forms
-		// and re-record the null explicitly.
-		const liveTier = this.#models.serviceTierEntry();
-		const liveTierJson = JSON.stringify(liveTier ?? null);
-		const branchTierJson = sawTierEntry ? branchTier : "null";
-		if (liveTierJson !== branchTierJson) {
-			this.sessionManager.appendServiceTierChange(liveTier);
-		}
-	}
-
-	/**
-	 * Record the live todo phases as a durable `user_todo_edit` snapshot on
-	 * the rewound branch. The rollback contract keeps live todo state, but a
-	 * reload syncs phases from the branch, where the latest todo tool result
-	 * is now off-branch; without a snapshot the visible list reverts on load.
-	 */
-	/**
-	 * Re-record the live mode on the rewound branch. Mode transitions always
-	 * journal, so the pre-rewind journal entry IS the live state; when the
-	 * rewind drops the transition, a reload would otherwise reconcile to
-	 * `none` while the process keeps running in that mode.
-	 */
-	#rejournalModeEntry(mode: string, modeData: Record<string, unknown> | undefined): void {
-		const rewound = this.sessionManager.buildSessionContext();
-		if (rewound.mode === mode && JSON.stringify(rewound.modeData ?? null) === JSON.stringify(modeData ?? null)) {
-			return;
-		}
-		this.sessionManager.appendModeChange(mode, modeData);
-	}
-
-	#recordTodoSnapshot(): void {
-		const phases = this.getTodoPhases();
-		const branchLatest = getLatestTodoPhasesFromEntries(this.sessionManager.getBranch());
-		if (todoPhasesEqual(branchLatest, phases)) return;
-		// Journal the empty list too: the branch's older non-empty state is
-		// what a reload would otherwise restore.
-		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
-	}
-
-	/**
-	 * Why rollback must refuse right now, or undefined when idle. Mirrors the
-	 * /btw branch guard: streaming, in-flight bash/python results, compaction,
-	 * handoff generation, and retries all append or rewrite history after the
-	 * operator pressed the key, and would land past the rollback boundary
-	 * (reintroducing retracted content or an invalid compaction boundary).
-	 */
-	#rollbackBlockReason(): string | undefined {
-		if (this.isStreaming) return "streaming";
-		if (this.isBashRunning) return "a bash execution is running";
-		if (this.isEvalRunning) return "a python execution is running";
-		if (this.isCompacting) return "compaction is running";
-		if (this.isGeneratingHandoff) return "handoff generation is running";
-		if (this.isRetrying) return "a retry is in progress";
-		if (this.hasPendingAsyncWork()) return "async work is still pending";
-		if (this.hasPostPromptWork) return "post-prompt work is still pending";
-		return undefined;
-	}
-
-	async userUndo(steps = 1): Promise<{ ok: boolean; error?: string; droppedTurns?: number; rewoundTo?: string }> {
-		const busy = this.#rollbackBlockReason();
-		if (busy) {
-			return { ok: false, error: `Cannot /undo while ${busy}.` };
-		}
-		const entries = this.sessionManager.getBranch();
-		const userIdx = entries.reduce<number[]>((acc, entry, i) => {
-			if (this.#isUserTurnEntry(entry)) acc.push(i);
-			return acc;
-		}, []);
-		if (userIdx.length === 0) {
-			return { ok: false, error: "No user turns to undo." };
-		}
-		const n = Math.max(1, Math.min(Math.floor(steps) || 1, userIdx.length));
-		return this.#rewindUserTurnsBefore(entries, userIdx[userIdx.length - n]!, n);
-	}
-
-	/** Active-path user turns (oldest first), for the `/revert` picker. */
-	getUserTurns(limit = Number.POSITIVE_INFINITY): Array<{ entryId: string; timestamp: string; preview: string }> {
-		return this.sessionManager
-			.getBranch()
-			.filter(entry => this.#isUserTurnEntry(entry))
-			.slice(-limit)
-			.map(entry => ({
-				entryId: entry.id,
-				timestamp: entry.timestamp,
-				preview: this.#userTurnPreview(entry),
-			}));
-	}
-
-	/**
-	 * Sanitized, display-width-bounded first line of a message, for pickers
-	 * and journal metadata: tabs expand, control/escape sequences strip, and
-	 * truncation follows rendered width rather than code units.
-	 */
-	#previewText(message: AgentMessage): string {
-		return truncateToWidth(replaceTabs(sanitizeText(this.#messageTextPreview(message))), TRUNCATE_LENGTHS.LINE);
-	}
-
-	/** First non-empty text line of a message, for previews and prompt lists. */
-	#messageTextPreview(message: AgentMessage): string {
-		if (!("content" in message)) return "(empty)";
-		const { content } = message;
-		const text =
-			typeof content === "string"
-				? content
-				: content.flatMap(part => (part.type === "text" ? [part.text] : [])).join(" ");
-		return text.split("\n").find(line => line.trim().length > 0) ?? "(empty)";
-	}
-
-	/**
-	 * A user turn: a user message, a user-invoked `/skill:<name>` prompt, a
-	 * collaborative guest prompt, or any user-attributed custom message that
-	 * went through the prompt flow (extension sendMessage with triggerTurn) —
-	 * the latter is persisted ownership via the userTurn marker (a sibling of
-	 * details), stamped by #promptWithMessage. Skill and collab prompts also
-	 * reach the journal as legacy customTypes. Centralized so /undo, /revert,
-	 * and the picker agree.
-	 */
-	#isUserTurnEntry(entry: SessionEntry): boolean {
-		if (entry.type === "custom_message") {
-			if (entry.userTurn === true && entry.attribution === "user") {
-				return true;
-			}
-			return (
-				(entry.customType === SKILL_PROMPT_MESSAGE_TYPE || entry.customType === COLLAB_PROMPT_MESSAGE_TYPE) &&
-				entry.attribution === "user"
-			);
-		}
-		if (entry.type !== "message") return false;
-		const message = entry.message;
-		// Agent-authored messages that ride the provider-facing `user` role
-		// (parent IRC steers, MCP notification batches carry attribution
-		// "agent") are internal context, not operator turns.
-		return (
-			(message.role === "user" && message.attribution !== "agent") ||
-			(message.role === "custom" &&
-				((message.userTurn === true && message.attribution === "user") ||
-					isUserInvokedSkillPrompt(message) ||
-					(message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user")))
-		);
-	}
-
-	/** Preview line for either user-turn shape: message or persisted skill prompt. */
-	#userTurnPreview(entry: SessionEntry): string {
-		if (entry.type === "custom_message") {
-			const text =
-				typeof entry.content === "string"
-					? entry.content
-					: (entry.content ?? []).flatMap(part => (part.type === "text" ? [part.text] : [])).join(" ");
-			return truncateToWidth(
-				replaceTabs(sanitizeText(text.split("\n").find(line => line.trim().length > 0) ?? "(empty)")),
-				TRUNCATE_LENGTHS.LINE,
-			);
-		}
-		return entry.type === "message" ? this.#previewText(entry.message) : "(empty)";
-	}
-
-	/** `/revert <entryId>`: rewind to before an arbitrary earlier user turn. */
-	async userUndoTo(entryId: string): Promise<{ ok: boolean; error?: string; droppedTurns?: number }> {
-		const busy = this.#rollbackBlockReason();
-		if (busy) {
-			return { ok: false, error: `Cannot /revert while ${busy}.` };
-		}
-		const entries = this.sessionManager.getBranch();
-		const idx = entries.findIndex(entry => entry.id === entryId && this.#isUserTurnEntry(entry));
-		if (idx === -1) {
-			return { ok: false, error: "Turn not found on the active path." };
-		}
-		let turns = 0;
-		for (let i = idx; i < entries.length; i++) {
-			if (this.#isUserTurnEntry(entries[i]!)) turns++;
-		}
-		return this.#rewindUserTurnsBefore(entries, idx, turns);
-	}
-
-	/** Shared `/undo`|`/revert` core: branch off just before `entries[userTurnIdx]`. */
-	async #rewindUserTurnsBefore(
-		entries: SessionEntry[],
-		userTurnIdx: number,
-		n: number,
-	): Promise<{ ok: boolean; error?: string; droppedTurns?: number; rewoundTo?: string }> {
-		const target = entries[userTurnIdx] as SessionMessageEntry;
-		// The prompt-owned prelude (magic-keyword notices, eager todo/task
-		// guidance, image-description notices) is persisted immediately
-		// before the user message: anchor BEFORE the whole batch, or /undo
-		// leaves the dropped turn's hidden prelude — e.g. an image
-		// description — in the model context, violating the silent-rollback
-		// contract.
-		let anchorIdx = userTurnIdx - 1;
-		while (anchorIdx >= 0 && this.#isPromptPreludeEntry(entries[anchorIdx]!)) anchorIdx--;
-		const anchorId = anchorIdx >= 0 ? entries[anchorIdx]!.id : null;
-		const previousLeafId = this.sessionManager.getLeafId();
-		// Live role and mode state are only derivable from the pre-rewind
-		// journal: capture before the branch switch, then re-journal what the
-		// rewound branch lost (role for retry-fallback chains, mode so a
-		// reload does not silently exit plan/vibe/goal).
-		const liveRole = this.sessionManager.getLastModelChangeRole() ?? "default";
-		const preRewindMode = this.sessionManager.buildSessionContext();
-		const droppedEntries = entries.slice(anchorIdx + 1);
-		const droppedPrompts = droppedEntries
-			.filter(entry => this.#isUserTurnEntry(entry))
-			.map(entry => `- ${this.#userTurnPreview(entry)}`)
-			.join("\n");
-		// Cancellable pre-tree hook, same contract as ordinary tree
-		// navigation: extensions that guard tree mutation get a say before
-		// the rollback commits.
-		const cancelledByHook = await this.#beforeRollbackTreeChange(anchorId);
-		if (cancelledByHook) {
-			return { ok: false, error: cancelledByHook };
-		}
-		// SILENT undo contract: state after /undo is indistinguishable in
-		// context from the dropped turns never having happened. No rendered
-		// summary, no undo-report message — the rewound context is
-		// self-coherent because /undo drops a TAIL (kept, earlier entries
-		let markerId: string | undefined;
-		try {
-			this.#bash.withBranchTransition(() => {
-				markerId = this.sessionManager.branchWithSummary(anchorId, "", {
-					kind: "user-undo",
-					undoOf: previousLeafId,
-					steps: n,
-					droppedPrompts,
-					rewoundAt: new Date().toISOString(),
-				});
-			});
-		} catch (error) {
-			if (!(error instanceof SessionFileLockError)) throw error;
-			// branchWithSummary threw AFTER inserting the marker in memory:
-			// recover its id from the new leaf so the session_tree event still
-			// carries the summaryEntry extensions identify rollbacks by.
-			markerId ??= this.sessionManager.getLeafId() ?? undefined;
-			// Contended append-writer lock: the branch switch and marker
-			// already applied in-memory and the journal is marked divergent
-			// (the next append publishes a full rewrite), so the rollback is
-			// durable-deferred, not lost. Complete the in-memory transition
-			// below — aborting halfway would run the next turn with the
-			// pre-undo agent messages while persisting beneath the undo
-			// branch that excludes them.
-			logger.warn("Undo branch persistence contended; deferred to full rewrite", {
-				error: String(error),
-			});
-		}
-		const sessionContext = this.buildDisplaySessionContext();
-		this.agent.replaceMessages(sessionContext.messages);
-		this.#advisors.resetSessionState({ preserveCost: true });
-		this.#reconcileTtsrInjections();
-		this.#reconcilePlanReference();
-		// The replaced branch's xdev mount notices no longer apply: re-seed the
-		// announced-mount baseline from the rewound transcript and requeue the
-		// difference against the live mount set, so a rolled-back unmount (or
-		// mount) notice is re-delivered on the next prompt.
-		this.#tools.reconcileAnnouncedMounts();
-		// Todos are deliberately NOT rehydrated from the rewound branch: the
-		// rollback contract is context-only, so live todo state survives.
-		// Checkpoint/rewind runtime state IS rebuilt from the new branch (same
-		// as session switch): a #checkpointState pointing into the dropped
-		// tail would make #enforceRewindBeforeYield branch straight back to
-		// it, restoring what /undo just removed.
-		this.#rehydrateCheckpointRewindState();
-		// Each staging append is guarded INDIVIDUALLY: a contended append
-		// throws AFTER its entry landed in memory, but a shared try would skip
-		// the remaining calls entirely — their entries (live mode, todo
-		// state) would be missing even from the promised later full rewrite.
-		this.#stageDespiteContention("Undo control re-journal", () => this.#rejournalControlEntries(liveRole));
-		this.#stageDespiteContention("Undo todo snapshot", () => this.#recordTodoSnapshot());
-		this.#stageDespiteContention("Undo mode re-journal", () =>
-			this.#rejournalModeEntry(preRewindMode.mode, preRewindMode.modeData),
-		);
-		this.#closeCodexProviderSessionsForHistoryRewrite();
-		// The rollback is a branch the journal-derived extensions must see:
-		// emit session_tree (like every other branch move) so handlers that
-		// reconstruct state from journal entries — autoresearch controls,
-		// modes — resynchronize instead of keeping discarded-tail state.
-		await this.#emitHistoryTreeChange(previousLeafId, markerId);
-		return { ok: true, droppedTurns: n, rewoundTo: target.timestamp };
-	}
-
-	/**
-	 * `/redo`: reattach the turns dropped by the most recent `/undo`. Only
-	 * valid while that undo marker is still the active leaf; once the operator
-	 * appends new turns, redo refuses rather than abandon them.
-	 */
-	async userRedo(): Promise<{ ok: boolean; error?: string }> {
-		const busy = this.#rollbackBlockReason();
-		if (busy) {
-			return { ok: false, error: `Cannot /redo while ${busy}.` };
-		}
-		const entries = this.sessionManager.getBranch();
-		let lastBranch: BranchSummaryEntry | undefined;
-		for (let i = entries.length - 1; i >= 0; i--) {
-			if (entries[i]!.type === "branch_summary") {
-				lastBranch = entries[i] as BranchSummaryEntry;
-				break;
-			}
-		}
-		const details = lastBranch?.details as { kind?: string; undoOf?: string | null } | undefined;
-		if (details?.kind !== "user-undo" || !details.undoOf) {
-			return {
-				ok: false,
-				error: "No /undo to redo (last branch change was not a /undo, or turns were appended since).",
-			};
-		}
-		// Appending plain turns creates no branch summaries, so the marker can
-		// still be found after the operator continued. Redo is only safe while
-		// the marker is the active leaf: rebranching past newer turns would
-		// silently abandon them. Tolerated trailing kinds carry no conversation:
-		// control entries re-recorded by the rollback itself, and `custom`
-		// entries — the /undo emits session_tree, so a journal-derived handler
-		// may legitimately persist reconstructed state right after the marker
-		// (todo snapshots, mode state, extension reconciliation). Redo re-emits
-		// the corresponding tree event, letting those handlers rebuild their
-		// state on the restored branch, so replacing the entries is safe.
-		// Conversational `message` entries still block redo.
-		const branchEntries = this.sessionManager.getBranch();
-		const markerIdx = lastBranch ? branchEntries.findIndex(entry => entry.id === lastBranch!.id) : -1;
-		const onlyNonConversationalTrailing =
-			markerIdx !== -1 &&
-			branchEntries
-				.slice(markerIdx + 1)
-				.every(
-					entry =>
-						entry.type === "model_change" ||
-						entry.type === "thinking_level_change" ||
-						entry.type === "service_tier_change" ||
-						entry.type === "mode_change" ||
-						entry.type === "custom",
-				);
-		if (!lastBranch || (lastBranch.id !== this.sessionManager.getLeafId() && !onlyNonConversationalTrailing)) {
-			return { ok: false, error: "Turns were appended after the /undo — redo is no longer possible." };
-		}
-		const tipId = details.undoOf;
-		if (!this.sessionManager.hasEntry(tipId)) {
-			return { ok: false, error: "The undone turns were pruned by gc; redo is no longer possible." };
-		}
-		// Live role comes from the pre-restore journal (the undo path's
-		// re-journal made it the last role); pass it so redo does not flatten
-		// a smol/slow selection back to default. The same holds for a mode
-		// change made after the undo: re-journal the live payload on the
-		// restored branch so a reload keeps it.
-		const liveRole = this.sessionManager.getLastModelChangeRole() ?? "default";
-		const preRedoMode = this.sessionManager.buildSessionContext();
-		// Silent like /undo: the marker renders nothing, so context after
-		// /redo is simply the restored turns — no trace that an undo cycle
-		// happened.
-		// Cancellable pre-tree hook before the restore commits, mirroring
-		// the /undo path and ordinary tree navigation.
-		const cancelledByHook = await this.#beforeRollbackTreeChange(tipId);
-		if (cancelledByHook) {
-			return { ok: false, error: cancelledByHook };
-		}
-		const previousLeafId = this.sessionManager.getLeafId();
-		let markerId: string | undefined;
-		try {
-			this.#bash.withBranchTransition(() => {
-				markerId = this.sessionManager.branchWithSummary(tipId, "", { kind: "user-redo", redoOf: lastBranch!.id });
-			});
-		} catch (error) {
-			if (!(error instanceof SessionFileLockError)) throw error;
-			// Same recovery as /undo: the marker landed in memory before the
-			// persistence throw.
-			markerId ??= this.sessionManager.getLeafId() ?? undefined;
-			// Same deferred-persistence contract as /undo: the rebranch
-			// applied in-memory and the journal is marked divergent, so
-			// complete the in-memory restore rather than half-transition.
-			logger.warn("Redo branch persistence contended; deferred to full rewrite", {
-				error: String(error),
-			});
-		}
-		const sessionContext = this.buildDisplaySessionContext();
-		this.agent.replaceMessages(sessionContext.messages);
-		this.#advisors.resetSessionState({ preserveCost: true });
-		this.#reconcileTtsrInjections();
-		this.#reconcilePlanReference();
-		// Same as /undo: the restored branch's xdev mount notices re-seed the
-		// announced-mount baseline and requeue the live-mount difference.
-		this.#tools.reconcileAnnouncedMounts();
-		// Same as /undo: rebuild checkpoint state from the restored branch.
-		this.#rehydrateCheckpointRewindState();
-		// Individual guards, same contract as the undo block above.
-		this.#stageDespiteContention("Redo control re-journal", () => this.#rejournalControlEntries(liveRole));
-		this.#stageDespiteContention("Redo todo snapshot", () => this.#recordTodoSnapshot());
-		this.#stageDespiteContention("Redo mode re-journal", () =>
-			this.#rejournalModeEntry(preRedoMode.mode, preRedoMode.modeData),
-		);
-		this.#closeCodexProviderSessionsForHistoryRewrite();
-		// Same as /undo: journal-derived extensions must see the restored
-		// branch so they resynchronize their state to it.
-		await this.#emitHistoryTreeChange(previousLeafId, markerId);
-		return { ok: true };
-	}
-
-	/**
-	 * Run one rollback staging append, tolerating lock contention: the entry
-	 * has already landed in the in-memory tree when the append throws, and the
-	 * journal is marked divergent (the next append or close publishes the
-	 * full rewrite) — so only the warning is needed, never an abort.
-	 */
-	#stageDespiteContention(label: string, stage: () => void): void {
-		try {
-			stage();
-		} catch (error) {
-			if (!(error instanceof SessionFileLockError)) throw error;
-			logger.warn(`${label} persistence contended; deferred to full rewrite`, {
-				error: String(error),
-			});
-		}
-	}
-
-	/**
-	 * Prompt-owned prelude entries: custom_message entries the prompt
-	 * pipeline places immediately before a user turn (plan/goal/vibe mode
-	 * context, plan reference, magic-keyword notices, eager todo/task
-	 * guidance, image-description and xdev-mount notices). They belong to
-	 * the turn that follows them, so a rollback anchor must precede the
-	 * whole batch.
-	 *
-	 * Ownership is persisted: #promptWithMessage stamps each prelude
-	 * message with the promptPrelude marker (a sibling of `details`)
-	 * before dispatch and #persistMessageEnd copies it to the journal
-	 * entry, so any future prelude type is covered without touching this
-	 * predicate. The
-	 * customType whitelist below remains only for journals persisted before
-	 * the stamp existed. An extension's independent
-	 * sendCustomMessage({ triggerTurn: false }) carries neither marker and
-	 * survives.
-	 */
-	#isPromptPreludeEntry(entry: SessionEntry): boolean {
-		if (entry.type !== "custom_message") return false;
-		if (entry.promptPrelude === true) return true;
-		const customType = entry.customType;
-		return (
-			customType === "ultrathink-notice" ||
-			customType === "orchestrate-notice" ||
-			customType === "workflow-notice" ||
-			customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE ||
-			customType === "eager-todo-prelude" ||
-			customType === "eager-task-prelude" ||
-			// Legacy journals persisted before the stamp: the context types
-			// #promptWithMessage already placed immediately before the user
-			// message (plan reference/context, mode contexts, xdev notices).
-			customType === "plan-mode-reference" ||
-			customType === "plan-mode-context" ||
-			customType === "goal-mode-context" ||
-			customType === "vibe-mode-context" ||
-			customType === "xdev-mount-notice"
-		);
-	}
-
-	/**
-	 * Emit the cancellable `session_before_tree` event for an operator
-	 * rollback (/undo, /revert, /redo) BEFORE the branch switch commits —
-	 * same contract as ordinary tree navigation: the preparation is computed
-	 * from the current leaf and the rollback target, so commonAncestorId and
-	 * entriesToSummarize reflect the actual branch delta. Returns an error
-	 * message when a handler cancelled, undefined to proceed.
-	 */
-	async #beforeRollbackTreeChange(anchorId: string | null): Promise<string | undefined> {
-		if (!this.#extensionRunner?.hasHandlers("session_before_tree")) return undefined;
-		const oldLeafId = this.sessionManager.getLeafId();
-		let entriesToSummarize: SessionEntry[];
-		let commonAncestorId: string | null;
-		if (anchorId === null) {
-			// Root rewind: the target is BEFORE the first entry, so the entire
-			// old chain — including its first entry — is abandoned and there
-			// is no common ancestor on the target branch. Substituting the
-			// first entry as the collection anchor would exclude it from the
-			// reported delta.
-			entriesToSummarize = [];
-			let current = oldLeafId;
-			while (current) {
-				const entry = this.sessionManager.getEntry(current);
-				if (!entry) break;
-				entriesToSummarize.push(entry);
-				current = entry.parentId;
-			}
-			entriesToSummarize.reverse();
-			commonAncestorId = null;
-		} else {
-			const collected = collectEntriesForBranchSummary(this.sessionManager, oldLeafId, anchorId);
-			entriesToSummarize = collected.entries;
-			commonAncestorId = collected.commonAncestorId;
-		}
-		const result = (await this.#extensionRunner.emit({
-			type: "session_before_tree",
-			preparation: {
-				// Empty targetId means "before the first entry" (rewind to
-				// the session root), mirroring the null-leaf tree semantics.
-				targetId: anchorId ?? "",
-				oldLeafId,
-				commonAncestorId,
-				entriesToSummarize,
-				userWantsSummary: false,
-			},
-			signal: new AbortController().signal,
-		})) as SessionBeforeTreeResult | undefined;
-		if (result?.cancel) return "An extension cancelled the rollback.";
-		return undefined;
-	}
-
-	/**
-	 * Emit the `session_tree` history-change event for an operator rollback
-	 * (/undo, /revert, /redo), mirroring the regular branch paths: handlers
-	 * that reconstruct state from journal entries (autoresearch controls,
-	 * modes) resynchronize to the new branch instead of keeping state from
-	 * the discarded tail. Handlers can mutate entries, so the display
-	 * context is rebuilt afterwards.
-	 */
-	async #emitHistoryTreeChange(oldLeafId: string | null, markerId: string | undefined): Promise<void> {
-		if (!this.#extensionRunner?.hasHandlers("session_tree")) return;
-		const summaryEntry = markerId
-			? (this.sessionManager.getEntry(markerId) as BranchSummaryEntry | undefined)
-			: undefined;
-		await this.#extensionRunner.emit({
-			type: "session_tree",
-			newLeafId: this.sessionManager.getLeafId(),
-			oldLeafId,
-			summaryEntry,
-		});
-		const sessionContext = this.buildDisplaySessionContext();
-		this.agent.replaceMessages(sessionContext.messages);
-	}
-
 	/** Plan-mode decision affordances: `ask`, or plan approval via `propose`. */
 	#isPlanDecisionTool(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
 		return toolCall.name === "ask" || isProposeToolCall(toolCall);
@@ -20203,6 +19604,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#reconcilePlanReference(displayContext.messages);
+		this.#reconcileTtsrInjections();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
 		this.#branchSummaryAbortController = undefined;

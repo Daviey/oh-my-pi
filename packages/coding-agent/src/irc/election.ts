@@ -98,7 +98,12 @@ export class ElectionNode {
 	/** True once any lease (own or foreign) has been observed; gates the
 	 *  seat-open grace to contested transitions, not cold starts. */
 	#sawLease = false;
-	readonly options: Required<Pick<ElectionOptions, "leaseTtlMs" | "refreshMs" | "heartbeatMs" | "maxMiddles" | "claimDelayMs" | "minClaimIntervalMs">> & {
+	readonly options: Required<
+		Pick<
+			ElectionOptions,
+			"leaseTtlMs" | "refreshMs" | "heartbeatMs" | "maxMiddles" | "claimDelayMs" | "minClaimIntervalMs"
+		>
+	> & {
 		now: () => number;
 		schedule: (fn: () => void, ms: number) => { clear: () => void };
 	};
@@ -113,11 +118,13 @@ export class ElectionNode {
 			claimDelayMs: options.claimDelayMs ?? 50,
 			minClaimIntervalMs: options.minClaimIntervalMs ?? DEFAULT_MIN_CLAIM_INTERVAL_MS,
 			now: options.now ?? (() => Date.now()),
-			schedule: options.schedule ?? ((fn, ms) => {
-				const timer = setTimeout(fn, ms);
-				timer.unref?.();
-				return { clear: () => clearTimeout(timer) };
-			}),
+			schedule:
+				options.schedule ??
+				((fn, ms) => {
+					const timer = setTimeout(fn, ms);
+					timer.unref?.();
+					return { clear: () => clearTimeout(timer) };
+				}),
 		};
 	}
 
@@ -321,7 +328,11 @@ export class ElectionNode {
 			// Grace elapsed (or cold start): claim it. Optimistic leader
 			// until a better claim arrives — claimWins settles contention.
 			const middles = this.#leaderMiddles();
-			this.#lease = { leaderSessionId: this.ownSessionId, leaseUntil: now + this.options.leaseTtlMs, claimedAt: now };
+			this.#lease = {
+				leaderSessionId: this.ownSessionId,
+				leaseUntil: now + this.options.leaseTtlMs,
+				claimedAt: now,
+			};
 			this.#setRole("leader");
 			this.#sendClaim(this.#lease, middles);
 			this.#arm(() => this.#evaluate(), this.options.refreshMs);

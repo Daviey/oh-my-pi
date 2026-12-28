@@ -10,103 +10,363 @@ const FIONREAD_REQUEST: Partial<Record<NodeJS.Platform, bigint>> = {
 	linux: 0x541bn,
 };
 
-/** libc ioctl signature used by the stdin stall watchdog's kernel-queue probe. */
 type TtyIoctl = (fd: number, request: bigint, out: Pointer) => number;
-
-/** Cached libc ioctl binding; null once dlopen failed (stays disabled). */
-let ttyQueueProbe: TtyIoctl | null | undefined;
-
-/**
- * Bytes sitting readable in the kernel tty input queue of process stdin, or
- * -1 when the probe is unavailable (unsupported platform, dlopen failure, or
- * a non-tty fd — the ioctl fails). Callers treat -1 as "no watchdog here".
- */
-function ttyInputQueueBytes(): number {
-	if (ttyQueueProbe === undefined) {
-		const request = FIONREAD_REQUEST[process.platform];
-		if (!request) {
-			ttyQueueProbe = null;
-			return -1;
-		}
-		try {
-			const libc = dlopen(process.platform === "darwin" ? "libSystem.dylib" : "libc.so.6", {
-				ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
-			});
-			// Bun's NativeFunction has no nameable structural type; the cast fixes
-			// the declared signature.
-			ttyQueueProbe = libc.symbols.ioctl as TtyIoctl;
-		} catch {
-			ttyQueueProbe = null;
-		}
-	}
-	if (!ttyQueueProbe) return -1;
-	const out = new Int32Array(1);
-	const outPtr = ptr(out);
-	if (!outPtr) return -1;
-	try {
-		if (ttyQueueProbe(process.stdin.fd, FIONREAD_REQUEST[process.platform]!, outPtr) !== 0) return -1;
-	} catch {
-		return -1;
-	}
-	return out[0];
+type FdRead = (fd: number, buf: Pointer, count: bigint) => bigint;
+interface TtyNative {
+	ioctl: TtyIoctl;
+	read: FdRead;
 }
 
-/** libc read signature used by the stall watchdog's direct-input fallback. */
-type FdRead = (fd: number, buf: Pointer, count: number) => number;
+let ttyNative: TtyNative | null | undefined;
 
-/** Cached libc read binding; null once dlopen failed (stays disabled). */
-let ttyDirectRead: FdRead | null | undefined;
-
-/**
- * Decodes direct-read chunks across call boundaries so a UTF-8 sequence
- * split between two reads is never corrupted.
- */
-const stdinDirectDecoder = new TextDecoder();
-
-/**
- * Drain the kernel tty input queue of process stdin and deliver it straight
- * to the data handler, bypassing the JS stream. The stall watchdog's last
- * resort: strace of a live flapping corpse showed bun's `resume()` performs
- * exactly one speculative read and never re-registers the fd with epoll, so
- * a re-armed pump drains one batch and dies again. Callers must have paused
- * the stream first — then nothing else reads the fd and delivery is ours.
- * Returns the number of bytes delivered.
- */
-function ttyInputQueueRead(handler: (data: string) => void): number {
-	if (ttyDirectRead === undefined) {
+function loadTtyNative(platform: NodeJS.Platform): TtyNative | null {
+	const request = FIONREAD_REQUEST[platform];
+	if (!request) return null;
+	if (ttyNative === undefined) {
 		try {
-			const libc = dlopen(process.platform === "darwin" ? "libSystem.dylib" : "libc.so.6", {
-				read: { args: [FFIType.i32, FFIType.ptr, (FFIType as any).usize], returns: (FFIType as any).isize },
+			const libc = dlopen(platform === "darwin" ? "libSystem.dylib" : "libc.so.6", {
+				ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+				// POSIX read(2) takes a size_t and returns a signed ssize_t. Bun
+				// represents both 64-bit arguments and results as bigint.
+				read: { args: [FFIType.i32, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
 			});
-			ttyDirectRead = libc.symbols.read as unknown as FdRead;
+			ttyNative = {
+				ioctl: libc.symbols.ioctl as TtyIoctl,
+				read: libc.symbols.read as unknown as FdRead,
+			};
 		} catch {
-			ttyDirectRead = null;
+			ttyNative = null;
 		}
 	}
-	if (!ttyDirectRead) return 0;
-	const buf = new Uint8Array(4096);
-	const bufPtr = ptr(buf);
-	if (!bufPtr) return 0;
-	let delivered = 0;
-	try {
-		// Re-probe the count each round: bytes can arrive mid-drain, and
-		// reading at most the queued count never blocks.
-		for (let queued = ttyInputQueueBytes(); queued > 0; queued = ttyInputQueueBytes()) {
-			// isize returns BigInt — convert before arithmetic; mixing the
-			// two throws, and a throw after read(2) has consumed the bytes
-			// would drop them undelivered.
-			const n = Number(ttyDirectRead(process.stdin.fd, bufPtr, Math.min(queued, buf.length)));
-			if (n <= 0) break;
+	return ttyNative;
+}
+
+export type StdinQueueProbe =
+	| { readonly bytes: number; readonly error?: unknown }
+	| { readonly bytes: -1; readonly error: unknown };
+export type StdinQueueRead = {
+	readonly status: "ok" | "stopped" | "eof" | "read-error" | "delivery-error";
+	readonly bytes: number;
+	readonly error?: unknown;
+};
+
+/** Injectable syscall surface; tests exercise the real queue/drain implementation without libc. */
+export interface StdinQueueNative {
+	ioctl(fd: number, request: bigint, out: Int32Array): number;
+	read(fd: number, buffer: Uint8Array): bigint;
+}
+
+export interface StdinQueue {
+	probe(): StdinQueueProbe;
+	read(handler: (data: string) => void, canContinue: () => boolean): StdinQueueRead;
+	reset(): void;
+}
+
+/**
+ * Per-owner kernel queue access. Decoder state, buffers, and the descriptor
+ * never leak between ProcessTerminalInput instances or lifecycle epochs.
+ */
+export class TtyInputQueue implements StdinQueue {
+	readonly #fd: number;
+	readonly #platform: NodeJS.Platform;
+	readonly #native: StdinQueueNative | undefined;
+	readonly #queueSize = new Int32Array(1);
+	readonly #buffer = new Uint8Array(4096);
+	#decoder = new TextDecoder();
+
+	constructor(options: { fd: number; platform: NodeJS.Platform; native?: StdinQueueNative }) {
+		this.#fd = options.fd;
+		this.#platform = options.platform;
+		this.#native = options.native;
+	}
+
+	#syscalls(): StdinQueueNative | null {
+		if (this.#fd < 0 || !FIONREAD_REQUEST[this.#platform]) return null;
+		if (this.#native) return this.#native;
+		const native = loadTtyNative(this.#platform);
+		if (!native) return null;
+		return {
+			ioctl: (fd, request, out) => {
+				const outPtr = ptr(out);
+				if (!outPtr) throw new Error("could not allocate FIONREAD result pointer");
+				return native.ioctl(fd, request, outPtr);
+			},
+			read: (fd, buffer) => {
+				const bufferPtr = ptr(buffer);
+				if (!bufferPtr) throw new Error("could not allocate direct-read buffer pointer");
+				return native.read(fd, bufferPtr, BigInt(buffer.length));
+			},
+		};
+	}
+
+	probe(): StdinQueueProbe {
+		try {
+			const native = this.#syscalls();
+			if (!native) return { bytes: -1, error: new Error("FIONREAD is unavailable") };
+			const request = FIONREAD_REQUEST[this.#platform]!;
+			if (native.ioctl(this.#fd, request, this.#queueSize) !== 0) {
+				return { bytes: -1, error: new Error("FIONREAD failed") };
+			}
+			return { bytes: this.#queueSize[0] ?? 0 };
+		} catch (error) {
+			return { bytes: -1, error };
+		}
+	}
+
+	/**
+	 * Drain without blocking, delivering incrementally decoded UTF-8. The
+	 * ownership callback is checked before reading and immediately after each
+	 * synchronous application delivery, so stop/start invalidates this drain.
+	 */
+	read(handler: (data: string) => void, canContinue: () => boolean): StdinQueueRead {
+		let delivered = 0;
+		while (canContinue()) {
+			const queued = this.probe();
+			if (queued.bytes < 0) return { status: "read-error", bytes: delivered, error: queued.error };
+			if (queued.bytes === 0) return { status: "ok", bytes: delivered };
+			let n: number;
+			try {
+				const native = this.#syscalls();
+				if (!native) return { status: "read-error", bytes: delivered, error: new Error("read(2) is unavailable") };
+				// Convert only after checking the signed result: never feed a
+				// negative bigint to Uint8Array.subarray or claim it as delivery.
+				const result = native.read(this.#fd, this.#buffer.subarray(0, Math.min(queued.bytes, this.#buffer.length)));
+				if (result < 0n) {
+					return { status: "read-error", bytes: delivered, error: new Error(`read(2) failed (${result})`) };
+				}
+				if (result === 0n) return { status: "eof", bytes: delivered };
+				n = Number(result);
+				if (!Number.isSafeInteger(n) || n > this.#buffer.length) {
+					return {
+						status: "read-error",
+						bytes: delivered,
+						error: new Error(`invalid read(2) result (${result})`),
+					};
+				}
+			} catch (error) {
+				return { status: "read-error", bytes: delivered, error };
+			}
 			delivered += n;
-			handler(stdinDirectDecoder.decode(buf.subarray(0, n), { stream: true }));
+			let text: string;
+			try {
+				text = this.#decoder.decode(this.#buffer.subarray(0, n), { stream: true });
+			} catch (error) {
+				return { status: "delivery-error", bytes: delivered, error };
+			}
+			if (!text) continue;
+			try {
+				handler(text);
+			} catch (error) {
+				return { status: "delivery-error", bytes: delivered, error };
+			}
+			if (!canContinue()) return { status: "stopped", bytes: delivered };
 		}
-		handler(stdinDirectDecoder.decode());
-	} catch (err) {
-		// Delivery must never fail silently: a throw here can follow a read
-		// that already consumed bytes from the kernel queue.
-		logger.warn("stdin stall watchdog: direct read failed", { err: String(err), delivered });
+		return { status: "stopped", bytes: delivered };
 	}
-	return delivered;
+
+	reset(): void {
+		this.#decoder = new TextDecoder();
+	}
+}
+
+/** Optional stdin recovery wiring, injectable for deterministic lifecycle tests. */
+export interface StdinStallOptions {
+	readonly queue: StdinQueue;
+	readonly clock: {
+		now(): number;
+		schedule(ms: number, fn: () => void): () => void;
+	};
+	readonly stdin: {
+		on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+		off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+		resume(): unknown;
+		pause(): unknown;
+	};
+	readonly onData: (chunk: Buffer | string) => void;
+	readonly isStarted: () => boolean;
+	readonly onDisconnect: (reason: string) => void;
+	readonly log?: {
+		warn(message: string, context?: Record<string, unknown>): void;
+		error(message: string, context?: Record<string, unknown>): void;
+	};
+}
+
+/**
+ * One self-rescheduling recovery poll per input lifecycle. A generation is
+ * bumped before every cancellation, including cancellation from synchronous
+ * direct delivery. Old ticks can therefore never reattach, resume, schedule,
+ * or cancel work belonging to a later start.
+ */
+export class StdinStallRecovery {
+	readonly #options: StdinStallOptions;
+	readonly #state = new StdinStallWatchdog();
+	readonly #log: NonNullable<StdinStallOptions["log"]>;
+	#generation = 0;
+	#cancel: (() => void) | undefined;
+	#lastDataMs = 0;
+	#adopted = false;
+	#failedProbes = 0;
+	#failedReads = 0;
+	#recoveryFailed = false;
+
+	constructor(options: StdinStallOptions) {
+		this.#options = options;
+		this.#log = options.log ?? { warn: logger.warn, error: logger.error };
+	}
+
+	readonly onData = (chunk: Buffer | string): void => {
+		this.#lastDataMs = this.#options.clock.now();
+		this.#options.onData(chunk);
+	};
+
+	arm(): void {
+		this.disarm();
+		if (!this.#options.isStarted()) return;
+		const generation = this.#generation;
+		this.#lastDataMs = this.#options.clock.now();
+		this.#schedule(generation, STDIN_STALL_POLL_MS);
+	}
+
+	disarm(): void {
+		++this.#generation;
+		const cancel = this.#cancel;
+		this.#cancel = undefined;
+		cancel?.();
+		this.#state.reset();
+		this.#options.queue.reset();
+		this.#adopted = false;
+		this.#failedProbes = 0;
+		this.#failedReads = 0;
+		this.#recoveryFailed = false;
+	}
+
+	#live(generation: number): boolean {
+		return generation === this.#generation && this.#options.isStarted();
+	}
+
+	#schedule(generation: number, delay: number): void {
+		if (!this.#live(generation) || this.#cancel) return;
+		let fired = false;
+		const cancel = this.#options.clock.schedule(delay, () => {
+			if (fired || this.#cancel !== cancel || !this.#live(generation)) return;
+			fired = true;
+			this.#cancel = undefined;
+			try {
+				this.#tick(generation);
+			} catch (error) {
+				this.#log.error("stdin stall watchdog tick failed", { error: String(error) });
+				// A stream-listener exception must not silently kill subsequent
+				// polling or make a recovery failure escape its tick.
+				if (this.#live(generation)) this.#disarmPoll(generation);
+			} finally {
+				// One timer per generation, but continuously rescheduled while
+				// that generation owns the input. #tick returns during synchronous
+				// stop/restart; the generation check blocks stale rescheduling.
+				if (this.#live(generation)) {
+					this.#schedule(generation, this.#adopted ? STDIN_ADOPTED_POLL_MS : STDIN_STALL_POLL_MS);
+				}
+			}
+		});
+		this.#cancel = cancel;
+	}
+
+	#disarmPoll(generation: number): void {
+		if (!this.#live(generation)) return;
+		++this.#generation;
+		this.#cancel?.();
+		this.#cancel = undefined;
+	}
+
+	#tick(generation: number): void {
+		if (!this.#live(generation)) return;
+		if (this.#adopted || this.#recoveryFailed) {
+			if (this.#adopted) this.#delivery(generation);
+			return;
+		}
+		const queued = this.#options.queue.probe();
+		if (!this.#live(generation)) return;
+		if (queued.bytes < 0) {
+			this.#failedProbes++;
+			this.#log.warn("stdin stall watchdog: queue probe failed", { error: String(queued.error) });
+			if (this.#failedProbes >= 3) this.#disarmPoll(generation);
+			return;
+		}
+		const action = this.#state.sample(queued.bytes, this.#lastDataMs, this.#options.clock.now());
+		if (action === "none") {
+			this.#failedProbes = 0;
+			return;
+		}
+		this.#log.warn("stdin stall watchdog: reader stopped consuming; re-arming", {
+			action,
+			queued: queued.bytes,
+		});
+		if (action === "resume") {
+			this.#softRecover(generation);
+			return;
+		}
+		// Delivery can synchronously stop/drain/restart the input. Never touch
+		// the stream again unless this generation still owns it.
+		try {
+			this.#options.stdin.pause();
+			this.#options.stdin.off("data", this.#options.onData);
+			if (!this.#live(generation)) return;
+			const direct = this.#delivery(generation);
+			if (!this.#live(generation)) return;
+			if (action === "adopt" && direct && !this.#recoveryFailed) {
+				this.#adopted = true;
+			} else {
+				this.#options.stdin.on("data", this.#options.onData);
+				this.#options.stdin.resume();
+			}
+		} catch (error) {
+			this.#failRecovery(error);
+		}
+	}
+
+	#softRecover(generation: number): void {
+		if (!this.#live(generation)) return;
+		try {
+			this.#options.stdin.pause();
+			this.#options.stdin.resume();
+		} catch (error) {
+			this.#failRecovery(error);
+		}
+	}
+
+	#delivery(generation: number): boolean {
+		if (!this.#live(generation)) return false;
+		const result = this.#options.queue.read(this.onData, () => this.#live(generation));
+		if (!this.#live(generation)) return false;
+		if (result.bytes > 0) {
+			this.#log.warn("stdin stall watchdog: delivered queued input directly", { delivered: result.bytes });
+		}
+		if (result.status === "stopped") return false;
+		if (result.status === "eof") {
+			this.#options.onDisconnect("stdin ended");
+			return false;
+		}
+		if (result.status === "delivery-error") {
+			this.#failRecovery(result.error);
+			return false;
+		}
+		if (result.status === "read-error") {
+			this.#failedReads++;
+			this.#log.error("stdin stall watchdog: direct read failed", {
+				error: String(result.error),
+				delivered: result.bytes,
+				failures: this.#failedReads,
+			});
+			if (this.#failedReads >= 3 || !this.#adopted) this.#adopted = false;
+			return false;
+		}
+		this.#failedReads = 0;
+		return true;
+	}
+
+	#failRecovery(error: unknown): void {
+		this.#recoveryFailed = true;
+		this.#log.error("stdin stall watchdog recovery failed", { error: String(error) });
+	}
 }
 
 /**
@@ -240,11 +500,4 @@ export class StdinStallWatchdog {
 	}
 }
 
-
-export {
-	STDIN_ADOPTED_POLL_MS,
-	STDIN_STALL_POLL_MS,
-	StdinStallWatchdog,
-	ttyInputQueueBytes,
-	ttyInputQueueRead,
-};
+export { STDIN_ADOPTED_POLL_MS, STDIN_STALL_POLL_MS };

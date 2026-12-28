@@ -12,7 +12,50 @@ import { resolveHubArea } from "@oh-my-pi/pi-coding-agent/hub/settings";
 import type { HubAgentIdentity } from "@oh-my-pi/pi-coding-agent/irc/remote/client";
 import type { HubClientFrame, HubServerFrame } from "@oh-my-pi/pi-coding-agent/irc/remote/protocol";
 
-/** In-memory fake broker client: records publishes, replays injected frames. */
+/** In-memory fake MQTT broker: independent clients share subscriptions and retained rows. */
+class FakeHubBroker {
+	#clients = new Map<string, FakeMqttClient>();
+	#retained = new Map<string, string>();
+
+	connect(client: FakeMqttClient): void {
+		if (this.#clients.has(client.connectArgs.clientId)) throw new Error("duplicate MQTT client id");
+		this.#clients.set(client.connectArgs.clientId, client);
+	}
+
+	/** Broker-side replacement during the manager's reconnect. */
+	disconnect(client: FakeMqttClient): void {
+		if (this.#clients.get(client.connectArgs.clientId) === client) this.#clients.delete(client.connectArgs.clientId);
+	}
+
+	get clientIds(): string[] {
+		return [...this.#clients.keys()];
+	}
+
+	subscribe(client: FakeMqttClient): void {
+		for (const filter of client.subscribed) {
+			for (const [topic, payload] of this.#retained) {
+				if (FakeHubBroker.matches(filter.topic, topic)) client.deliver(topic, payload);
+			}
+		}
+	}
+
+	publish(topic: string, payload: string, retain?: boolean): void {
+		if (retain) {
+			if (payload) this.#retained.set(topic, payload);
+			else this.#retained.delete(topic);
+		}
+		for (const client of this.#clients.values()) {
+			if (client.subscribed.some(entry => FakeHubBroker.matches(entry.topic, topic))) {
+				client.deliver(topic, `${payload}\n`);
+			}
+		}
+	}
+
+	private static matches(filter: string, topic: string): boolean {
+		return filter.endsWith("+") ? topic.startsWith(filter.slice(0, -1)) : filter === topic;
+	}
+}
+
 class FakeMqttClient implements MqttLikeClient {
 	published: { topic: string; payload: string; qos?: number; retain?: boolean }[] = [];
 	subscribed: { topic: string; qos?: number }[] = [];
@@ -23,7 +66,10 @@ class FakeMqttClient implements MqttLikeClient {
 	#closeHandlers: (() => void)[] = [];
 	#errorHandlers: ((err: Error) => void)[] = [];
 
-	constructor(readonly connectArgs: MqttConnectArgs) {}
+	constructor(
+		readonly connectArgs: MqttConnectArgs,
+		private readonly broker?: FakeHubBroker,
+	) {}
 
 	async endAsync(force?: boolean): Promise<void> {
 		this.ended = true;
@@ -41,12 +87,14 @@ class FakeMqttClient implements MqttLikeClient {
 			qos: opts?.qos,
 			retain: opts?.retain,
 		});
+		this.broker?.publish(topic, this.published.at(-1)!.payload, opts?.retain);
 		return undefined;
 	}
 
 	async subscribeAsync(topic: string | string[], opts?: { qos?: number }): Promise<unknown> {
 		for (const one of Array.isArray(topic) ? topic : [topic]) {
 			this.subscribed.push({ topic: one, qos: opts?.qos });
+			this.broker?.subscribe(this);
 		}
 		return undefined;
 	}
@@ -54,7 +102,10 @@ class FakeMqttClient implements MqttLikeClient {
 	on(event: "message", cb: (topic: string, payload: Buffer) => void): void;
 	on(event: "close", cb: () => void): void;
 	on(event: "error", cb: (err: Error) => void): void;
-	on(event: string, cb: never | ((topic: string, payload: Buffer) => void) | (() => void) | ((err: Error) => void)): void {
+	on(
+		event: string,
+		cb: never | ((topic: string, payload: Buffer) => void) | (() => void) | ((err: Error) => void),
+	): void {
 		if (event === "message") this.#messageHandlers.push(cb as (topic: string, payload: Buffer) => void);
 		else if (event === "close") this.#closeHandlers.push(cb as () => void);
 		else if (event === "error") this.#errorHandlers.push(cb as (err: Error) => void);
@@ -63,12 +114,12 @@ class FakeMqttClient implements MqttLikeClient {
 	/** Test-side injection: deliver a publish from the broker. */
 	deliver(topic: string, payload: string | Buffer): void {
 		const buffer = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-		for (const handler of [...this.#messageHandlers]) handler(topic, buffer);
+		for (const handler of this.#messageHandlers) handler(topic, buffer);
 	}
 
 	/** Test-side injection: broker dropped the connection. */
 	simulateClose(): void {
-		for (const handler of [...this.#closeHandlers]) handler();
+		for (const handler of this.#closeHandlers) handler();
 	}
 
 	lastFrames(): (HubClientFrame | HubServerFrame)[] {
@@ -77,7 +128,16 @@ class FakeMqttClient implements MqttLikeClient {
 			.flatMap(entry => entry.payload.split("\n").filter(Boolean))
 			.map(line => JSON.parse(line) as HubClientFrame | HubServerFrame);
 	}
+}
 
+function connectPeer(broker: FakeHubBroker, overrides: Partial<HubAgentIdentity>): Promise<MqttHubClient | null> {
+	installFactory(broker);
+	return MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity(overrides) });
+}
+
+function endpointId(fake: FakeMqttClient): string {
+	const retained = fake.published.find(entry => entry.topic.includes("/presence/") && entry.retain && entry.payload);
+	return JSON.parse(retained!.payload).sessionId as string;
 }
 
 /** Connected fakes created by the installed factory (for assertions/teardown). */
@@ -87,11 +147,12 @@ const connectCalls: (MqttConnectArgs | null)[] = [];
 /** Per-test factory result override. */
 let nextResult: MqttConnectResult | undefined;
 
-function installFactory(): void {
+function installFactory(broker?: FakeHubBroker): void {
 	setMqttConnectFactory(args => {
 		connectCalls.push(args);
 		if (nextResult !== undefined) return Promise.resolve(nextResult);
-		const fake = new FakeMqttClient(args);
+		const fake = new FakeMqttClient(args, broker);
+		broker?.connect(fake);
 		fakes.push(fake);
 		return Promise.resolve(fake);
 	});
@@ -130,7 +191,11 @@ afterEach(() => {
 
 describe("mqtt hub transport", () => {
 	it("missing credentials: connect resolves null and never touches the broker", async () => {
-		const client = await MqttHubClient.connect({ url: "mqtt://broker.local:1883", area: "team", identity: identity() });
+		const client = await MqttHubClient.connect({
+			url: "mqtt://broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		expect(client).toBeNull();
 		expect(connectCalls).toEqual([]);
 	});
@@ -177,36 +242,40 @@ describe("mqtt hub transport", () => {
 		const explicit = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "  fleet-a  ",
-			identity: identity(),
+			identity: identity({ sessionId: "abc123" }),
 		});
 		expect(explicit!.area).toBe("fleet-a");
 		const fakeA = fakes[0]!;
 		expect(fakeA.subscribed.map(entry => entry.topic)).toContain("hub/fleet-a/frames");
 		expect(fakeA.subscribed.map(entry => entry.topic)).toContain("hub/fleet-a/presence/+");
-		expect(fakeA.published.some(entry => entry.topic === "hub/fleet-a/presence/Main:4242" && entry.retain)).toBe(true);
-		expect(fakeA.published.filter(entry => entry.topic === "hub/fleet-a/frames").every(entry => entry.qos === 1)).toBe(true);
+		expect(fakeA.published.some(entry => entry.topic === "hub/fleet-a/presence/Main:abc123" && entry.retain)).toBe(
+			true,
+		);
+		expect(
+			fakeA.published.filter(entry => entry.topic === "hub/fleet-a/frames").every(entry => entry.qos === 1),
+		).toBe(true);
 
 		const fallback = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "   ",
-			identity: identity(),
+			identity: identity({ sessionId: "def456" }),
 		});
 		expect(fallback!.area).toBe("default");
 		const fakeB = fakes[1]!;
 		expect(fakeB.subscribed.map(entry => entry.topic)).toContain("hub/default/frames");
-		expect(fakeB.published.some(entry => entry.topic === "hub/default/presence/Main:4242")).toBe(true);
+		expect(fakeB.published.some(entry => entry.topic === "hub/default/presence/Main:def456")).toBe(true);
 
 		explicit!.close();
 		fallback!.close();
 	});
 
-	it("client id is omp-<area>-<agentId>-<pid>", async () => {
+	it("client id is omp-<area>-<agentId>-<sessionId>", async () => {
 		const client = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "team",
-			identity: identity({ agentId: "Worker", pid: 99 }),
+			identity: identity({ agentId: "Worker", pid: 99, sessionId: "abc123" }),
 		});
-		expect(connectCalls[0]!.clientId).toBe("omp-team-Worker-99");
+		expect(connectCalls[0]!.clientId).toBe("omp-team-Worker-abc123");
 		client!.close();
 	});
 
@@ -214,16 +283,16 @@ describe("mqtt hub transport", () => {
 		const client = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "team",
-			identity: identity(),
+			identity: identity({ sessionId: "abc123" }),
 		});
 		const fake = fakes[0]!;
-		const retainedRow = fake.published.find(entry => entry.topic === "hub/team/presence/Main:4242");
+		const retainedRow = fake.published.find(entry => entry.topic === "hub/team/presence/Main:abc123");
 		expect(retainedRow?.retain).toBe(true);
 		expect(JSON.parse(retainedRow!.payload).agentId).toBe("Main");
 
 		client!.close();
 		await Bun.sleep(10); // close() clears presence asynchronously
-		const cleared = fake.published.filter(entry => entry.topic === "hub/team/presence/Main:4242").pop();
+		const cleared = fake.published.filter(entry => entry.topic === "hub/team/presence/Main:abc123").pop();
 		expect(cleared!.payload).toBe("");
 		expect(cleared!.retain).toBe(true);
 		expect(fake.ended).toBe(true);
@@ -233,7 +302,7 @@ describe("mqtt hub transport", () => {
 		const client = await MqttHubClient.connect({
 			url: "mqtt://u:p@broker.local:1883",
 			area: "team",
-			identity: identity(),
+			identity: identity({ sessionId: "abc123" }),
 		});
 		const fake = fakes[0]!;
 		fake.deliver(
@@ -244,10 +313,7 @@ describe("mqtt hub transport", () => {
 		expect(roster.map(entry => entry.agentId)).toEqual(["Worker"]);
 
 		// Self-echo of own registration never enters the roster.
-		fake.deliver(
-			hubPresenceTopic("team", "Main", 4242),
-			JSON.stringify(identity()),
-		);
+		fake.deliver(hubPresenceTopic("team", "Main", "abc123"), JSON.stringify(identity({ sessionId: "abc123" })));
 		roster = await client!.roster();
 		expect(roster.map(entry => entry.agentId)).toEqual(["Worker"]);
 
@@ -257,33 +323,155 @@ describe("mqtt hub transport", () => {
 		client!.close();
 	});
 
-	it("delivery filtering: wrong agentId not delivered, right one delivered, pid narrows", async () => {
-		const me = identity({ agentId: "Main", pid: 4242 });
-		const client = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: me });
+	it("delivery filtering honors agentId but never trusts a cross-host PID alone", async () => {
+		const client = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		const fake = fakes[0]!;
 		const delivered: string[] = [];
 		client!.onDelivery(msg => delivered.push(msg.body));
 
-		// Wrong agentId: not for us.
-		fake.deliver(hubFramesTopic("team"), `${JSON.stringify({ type: "publish", msg: { id: "m1", from: "a", to: "b", body: "nope", ts: 1 }, targets: [{ agentId: "Worker" }] })}\n`);
+		fake.deliver(
+			hubFramesTopic("team"),
+			`${JSON.stringify({ type: "publish", msg: { id: "m1", from: "a", to: "b", body: "nope", ts: 1 }, targets: [{ agentId: "Worker" }] })}\n`,
+		);
 		expect(delivered).toEqual([]);
 
-		// Right agentId, no pid: delivered.
-		fake.deliver(hubFramesTopic("team"), `${JSON.stringify({ type: "publish", msg: { id: "m2", from: "a", to: "Main", body: "hello", ts: 2 }, targets: [{ agentId: "Main" }] })}\n`);
+		fake.deliver(
+			hubFramesTopic("team"),
+			`${JSON.stringify({ type: "publish", msg: { id: "m2", from: "a", to: "Main", body: "hello", ts: 2 }, targets: [{ agentId: "Main" }] })}\n`,
+		);
 		expect(delivered).toEqual(["hello"]);
 
-		// Right agentId but pid of a different process: not delivered.
-		fake.deliver(hubFramesTopic("team"), `${JSON.stringify({ type: "publish", msg: { id: "m3", from: "a", to: "Main", body: "other pid", ts: 3 }, targets: [{ agentId: "Main", pid: 9999 }] })}\n`);
+		for (const [n, pid] of [
+			[3, 9999],
+			[4, 4242],
+		] as const) {
+			fake.deliver(
+				hubFramesTopic("team"),
+				`${JSON.stringify({ type: "publish", msg: { id: `m${n}`, from: "a", to: "Main", body: "unsafe pid", ts: n }, targets: [{ agentId: "Main", pid }] })}\n`,
+			);
+		}
 		expect(delivered).toEqual(["hello"]);
-
-		// pid narrowing matches this exact process.
-		fake.deliver(hubFramesTopic("team"), `${JSON.stringify({ type: "publish", msg: { id: "m4", from: "a", to: "Main", body: "exact pid", ts: 4 }, targets: [{ agentId: "Main", pid: 4242 }] })}\n`);
-		expect(delivered).toEqual(["hello", "exact pid"]);
 		client!.close();
 	});
 
+	it("same agent and PID on two fake hosts remain independently addressable", async () => {
+		const broker = new FakeHubBroker();
+		const sessionA = "11111111-1111-4111-8111-111111111111";
+		const sessionB = "22222222-2222-4222-8222-222222222222";
+		const sessionC = "33333333-3333-4333-8333-333333333333";
+		const a = await connectPeer(broker, { sessionId: sessionA });
+		const b = await connectPeer(broker, { sessionId: sessionB });
+		const c = await connectPeer(broker, { sessionId: sessionC, pid: 9000 });
+		expect(a).not.toBeNull();
+		expect(b).not.toBeNull();
+		expect(c).not.toBeNull();
+		expect(new Set(broker.clientIds)).toEqual(
+			new Set([`omp-team-Main-${sessionA}`, `omp-team-Main-${sessionB}`, `omp-team-Main-${sessionC}`]),
+		);
+		expect(fakes[1]!.connectArgs.willTopic).toBe(`hub/team/presence/Main:${sessionB}`);
+
+		expect(await a!.roster()).toEqual([
+			expect.objectContaining({ sessionId: sessionB, pid: 4242 }),
+			expect.objectContaining({ sessionId: sessionC, pid: 9000 }),
+		]);
+		const deliveryA: string[] = [];
+		const deliveryB: string[] = [];
+		const deliveryC: string[] = [];
+		a!.onDelivery(msg => deliveryA.push(msg.body));
+		b!.onDelivery(msg => deliveryB.push(msg.body));
+		c!.onDelivery(msg => deliveryC.push(msg.body));
+
+		const result = await a!.publish({ id: "only-b", from: "Main", to: "Main", body: "one host", ts: 1 }, [
+			{ project: "proj-a", agentId: "Main", sessionId: sessionB },
+		]);
+		expect(result).toEqual({ results: [{ to: "Main", ok: true }] });
+		expect(deliveryA).toEqual([]);
+		expect(deliveryB).toEqual(["one host"]);
+		expect(deliveryC).toEqual([]);
+		const sent = fakes[0]!
+			.lastFrames()
+			.find((frame): frame is Extract<HubClientFrame, { type: "publish" }> => frame.type === "publish");
+		expect(sent?.msg.fromSessionId).toBe(sessionA);
+
+		const requestsB: string[] = [];
+		const requestsC: string[] = [];
+		b!.onRequest(async (msg, from) => {
+			requestsB.push(`${msg.fromSessionId}:${from}`);
+			return { id: "answer-b", from: "Main", to: "Main", body: "reply from B", ts: 3 };
+		});
+		c!.onRequest(async () => {
+			requestsC.push("unexpected");
+			return null;
+		});
+		const response = await a!.request({ id: "rpc-b", from: "Main", to: "Main", body: "question", ts: 2 }, [
+			{ project: "proj-a", agentId: "Main", sessionId: sessionB },
+		]);
+		expect(response?.msg.body).toBe("reply from B");
+		expect(response?.msg.fromSessionId).toBe(sessionB);
+		expect(requestsB).toEqual([`${sessionA}:Main`]);
+		expect(requestsC).toEqual([]);
+
+		// Legacy PID-only addressing cannot be made safe by a momentarily
+		// unique-looking roster: both same-PID hosts reject even their own PID.
+		for (const pid of [4242, 9000]) {
+			const frame = {
+				type: "request",
+				id: `legacy-${pid}`,
+				msg: { id: `legacy-msg-${pid}`, from: "Main", to: "Main", body: "ambiguous", ts: 4 },
+				targets: [{ project: "proj-a", agentId: "Main", pid }],
+				fromProject: "proj-a",
+			};
+			await fakes[0]!.publishAsync(hubFramesTopic("team"), `${JSON.stringify(frame)}\n`);
+		}
+		// Manual peer request handlers are synchronous until their first await;
+		// queue a deterministic fallback assertion and flush the microtask queue.
+		await Promise.resolve();
+		expect(requestsB).toEqual([`${sessionA}:Main`]);
+		expect(requestsC).toEqual([]);
+
+		a!.close();
+		b!.close();
+		c!.close();
+	});
+
+	it("missing/invalid session ids retain one process UUID across client recreation", async () => {
+		const broker = new FakeHubBroker();
+		const a = await connectPeer(broker, {});
+		broker.disconnect(fakes[0]!);
+		const b = await connectPeer(broker, { sessionId: "not a session!" });
+		expect(a).not.toBeNull();
+		expect(b).not.toBeNull();
+		const tokenA = endpointId(fakes[0]!);
+		const tokenB = endpointId(fakes[1]!);
+		expect(tokenA).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+		expect(tokenB).toBe(tokenA);
+		expect(fakes[0]!.connectArgs.clientId).toBe(`omp-team-Main-${tokenA}`);
+		expect(fakes[1]!.connectArgs.clientId).toBe(`omp-team-Main-${tokenB}`);
+		expect(
+			JSON.parse(fakes[0]!.published.find(entry => entry.topic.includes("/presence/") && entry.payload)!.payload)
+				.pid,
+		).toBe(4242);
+		await a!.publish({ id: "anon", from: "Main", to: "Main", body: "reply token", ts: 1 }, [
+			{ agentId: "Main", sessionId: tokenB },
+		]);
+		const sent = fakes[0]!
+			.lastFrames()
+			.find((frame): frame is Extract<HubClientFrame, { type: "publish" }> => frame.type === "publish");
+		expect(sent?.msg.fromSessionId).toBe(tokenA);
+		a!.close();
+		b!.close();
+	});
+
 	it("publish fans out on the frames topic and matching peers ack by frame id", async () => {
-		const client = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity() });
+		const client = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		const fake = fakes[0]!;
 
 		const pending = client!.publish({ id: "req-1", from: "Main", to: "Worker", body: "ping", ts: 1 }, [
@@ -310,7 +498,11 @@ describe("mqtt hub transport", () => {
 	});
 
 	it("publish with no matching peer resolves null on timeout", async () => {
-		const client = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity() });
+		const client = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		const result = await client!.publish({ id: "req-2", from: "Main", to: "Ghost", body: "anyone?", ts: 2 }, [
 			{ agentId: "Ghost" },
 		]);
@@ -336,10 +528,14 @@ describe("mqtt hub transport", () => {
 	});
 
 	it("setStatus republishes retained presence with the new status", async () => {
-		const client = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity() });
+		const client = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		const fake = fakes[0]!;
 		await client!.setStatus("idle", "waiting on tests");
-		const row = fake.published.filter(entry => entry.topic === "hub/team/presence/Main:4242").pop();
+		const row = fake.published.filter(entry => entry.topic === `hub/team/presence/Main:${endpointId(fake)}`).pop();
 		expect(row!.retain).toBe(true);
 		expect(JSON.parse(row!.payload).status).toBe("idle");
 		expect(JSON.parse(row!.payload).activity).toBe("waiting on tests");
@@ -347,7 +543,11 @@ describe("mqtt hub transport", () => {
 	});
 
 	it("broker close invokes the onClose handler", async () => {
-		const client = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity() });
+		const client = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity(),
+		});
 		let closed = 0;
 		client!.onClose(() => closed++);
 		fakes[0]!.simulateClose();
@@ -378,7 +578,6 @@ describe("topic helpers", () => {
 		expect(hubPresenceTopic("fleet", "Main", 4242)).toBe("hub/fleet/presence/Main:4242");
 	});
 });
-
 
 describe("stuck-socket watchdog", () => {
 	beforeEach(() => {

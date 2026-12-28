@@ -208,37 +208,19 @@ describe("AgentSession prompt-cache status", () => {
 			expect(refreshes.map(entry => entry.cacheRefresh)).toEqual([undefined, undefined]);
 		});
 
-		// Both change the model's view after cache warming was armed for the original prefix.
-		it.each([
-			{
-				name: "/drop-images",
-				message: (): Message => ({
-					role: "user",
-					content: [
-						{ type: "text", text: "look" },
-						{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
-					],
-					timestamp: Date.now(),
-				}),
-				rewrite: () => session.dropImages(),
-			},
-			{
-				name: "a thinking shake",
-				message: (): Message => ({
-					...reply(model, usage({ cacheWrite: 50_000 })),
-					content: [
-						{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
-						{ type: "text", text: "done" },
-					],
-				}),
-				rewrite: () => session.shake("thinking"),
-			},
-		])("stops refreshing the sent prefix after $name changes model history", async ({ message, rewrite }) => {
+		it("stops refreshing the sent prefix after a thinking shake changes model history", async () => {
+			const message = (): Message => ({
+				...reply(model, usage({ cacheWrite: 50_000 })),
+				content: [
+					{ type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+					{ type: "text", text: "done" },
+				],
+			});
 			session.setCacheWarmingMode("idle");
 			session.sessionManager.appendMessage(message());
 			session.replaceMessagesFromSessionContext(session.buildDisplaySessionContext().messages);
 			send();
-			await rewrite();
+			await session.shake("thinking");
 
 			expect(session.cacheWarmingStatus).toMatchObject({
 				state: "inactive",

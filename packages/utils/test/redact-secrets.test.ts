@@ -21,6 +21,11 @@ describe("redactSecrets", () => {
 		expect(out).toContain("https://<redacted>@example.test/feed");
 	});
 
+	it("redacts opaque token assignments without swallowing later query params", () => {
+		const out = redactSecrets("failed ?apiKey=SECRET123&limit=10 access_token=opaque-value");
+		expect(out).toBe("failed ?apiKey=<redacted>&limit=10 access_token=<redacted>");
+	});
+
 	it("redacts sk-/rk- prefixed keys but leaves bare hex", () => {
 		const skKey = "sk-" + "q7w9e2r4t6y8u0i1"; // non-hex body, constructed not typed
 		const bareHex = "6323c46a8f7693e56a2ad5f8c76403f8"; // probe-verified survives

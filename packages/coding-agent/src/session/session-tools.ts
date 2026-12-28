@@ -2472,25 +2472,24 @@ export class SessionTools {
 		this.#announcedMounts.clear();
 		this.#announcedMountsSeeded = false;
 		this.#ensureAnnouncedMountsSeeded();
-		const current = this.#xdev?.mountedNames;
-		if (!current) return;
-		const pending = this.#pendingXdevMountDelta ?? { added: new Set<string>(), removed: new Set<string>() };
+		const current = this.#collectPresentedMounts();
+		const pending = this.#pendingToolCommandMountDelta ?? { added: new Set<string>(), removed: new Set<string>() };
 		// First drop pending entries the restored branch already satisfies: a
 		// queued mount (rolled back by /undo) whose notice /redo then restores
 		// is known to the transcript again, and delivering it would duplicate
 		// the notice; symmetrically a queued removal for a device the restored
 		// transcript no longer announces is moot.
-		for (const name of [...pending.added]) {
+		for (const name of pending.added) {
 			if (this.#announcedMounts.has(name)) pending.added.delete(name);
 		}
-		for (const name of [...pending.removed]) {
+		for (const name of pending.removed) {
 			if (!this.#announcedMounts.has(name)) pending.removed.delete(name);
 		}
 		// Live but not announced by the surviving transcript: requeue a mount
 		// notice; announced by the transcript but not live: requeue a removal.
 		// Coalesce against any surviving pending delta exactly like
 		// #notifyXdevMountDelta so an unmount cancels an undelivered mount.
-		for (const name of current) {
+		for (const name of current.keys()) {
 			if (this.#announcedMounts.has(name)) continue;
 			if (!pending.removed.delete(name)) pending.added.add(name);
 		}
@@ -2498,7 +2497,7 @@ export class SessionTools {
 			if (current.has(name)) continue;
 			if (!pending.added.delete(name)) pending.removed.add(name);
 		}
-		this.#pendingXdevMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
+		this.#pendingToolCommandMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
 	}
 
 	/**

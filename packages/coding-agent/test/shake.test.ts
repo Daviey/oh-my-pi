@@ -555,7 +555,7 @@ describe("AgentSession shake", () => {
 			};
 			sessionManager.appendMessage(withImage);
 
-			const result = await session.shake("images");
+			const result = await session.shake("images", { keepRecent: 0 });
 
 			expect(result).toMatchObject({ mode: "images", imagesDropped: 1 });
 			expect(JSON.stringify(branchUsers()[0]?.content)).not.toContain('"image"');
@@ -585,7 +585,7 @@ describe("AgentSession shake", () => {
 				if (imageFirst) expect(before).toBe(20_000);
 				else expect(before).toBeGreaterThan(20_000);
 
-				const result = await session.shake("images");
+				const result = await session.shake("images", { keepRecent: 0 });
 
 				expect(result.imagesDropped).toBe(1);
 				expect(result.tokensFreed).toBe(imageTokens);
@@ -624,7 +624,7 @@ describe("AgentSession shake", () => {
 			const result = await session.shake("images");
 
 			expect(result).toMatchObject({ mode: "images", imagesDropped: 1 });
-			const contents = branchUsers().map(message => message.content);
+			const contents = branchUsers().map(message => (Array.isArray(message.content) ? message.content : []));
 			expect(contents[0]?.some(block => block.type === "text" && block.text === "old screenshot")).toBe(true);
 			expect(contents[1]?.some(block => block.type === "image")).toBe(true);
 		});
@@ -639,8 +639,8 @@ describe("AgentSession shake", () => {
 			const removed = await session.dropImages({ keepRecent: 0 });
 
 			expect(removed.removed).toBe(1);
-			const content = branchUsers()[0]?.content ?? [];
-			expect(content.some(block => block.type === "image")).toBe(false);
+			const content = branchUsers()[0]?.content;
+			expect(Array.isArray(content) ? content.some(block => block.type === "image") : false).toBe(false);
 		});
 	});
 

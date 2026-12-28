@@ -543,7 +543,7 @@ describe("persisted subagent revival", () => {
 	});
 
 	it("closes the reopened manager when the session factory rejects during revival", async () => {
-		const cwd = makeTempDir("@pi-revive-factory-reject-");
+		const cwd = makeTempDir();
 		const sessionFile = await createPersistedSession(cwd);
 		// A real file-backed manager with a durable owner claim, handed to the
 		// reviver before the factory rejects.

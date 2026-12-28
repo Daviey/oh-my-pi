@@ -36,14 +36,23 @@ describe("IRC reply addressing", () => {
 		// The caller's message object is never mutated.
 		expect(msg.fromSessionId).toBeUndefined();
 		// An explicit stamp wins (forwarding another peer's message).
-		expect(stampSenderSession({ ...msg, fromSessionId: "original" }, { sessionId: "mine" }).fromSessionId).toBe("original");
+		expect(stampSenderSession({ ...msg, fromSessionId: "original" }, { sessionId: "mine" }).fromSessionId).toBe(
+			"original",
+		);
 		// No session id on the identity: message passes through unchanged.
 		expect(stampSenderSession(msg, undefined)).toBe(msg);
 	});
 
 	it("addresses replies by session id when the sender stamped one", async () => {
 		const { bridge, woken } = makeBridge();
-		await bridge.deliver({ id: "m2", from: "Main", to: "Main", body: "cross-project ping", ts: 1, fromSessionId: "01a10315-peer" });
+		await bridge.deliver({
+			id: "m2",
+			from: "Main",
+			to: "Main",
+			body: "cross-project ping",
+			ts: 1,
+			fromSessionId: "01a10315-peer",
+		});
 		const text = recordText(woken[0]);
 		expect(text).toContain("[sender session: 01a10315-peer]");
 		expect(text).toContain('path: "agent://session:01a10315-peer"');

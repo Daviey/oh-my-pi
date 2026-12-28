@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `discoverGitHubCopilotModelsForAuto` to resolve the GitHub Copilot `auto` selector against a concrete raw-host model pool.
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
 ### Fixed

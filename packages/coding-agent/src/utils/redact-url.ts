@@ -1,4 +1,4 @@
-const SENSITIVE_QUERY_PARAM = /key|token|secret|auth/i;
+import { SENSITIVE_QUERY_PARAM } from "@oh-my-pi/pi-utils";
 
 /**
  * Drop URL userinfo and fragments. By default, redact only query parameters

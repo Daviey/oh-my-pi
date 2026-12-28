@@ -393,7 +393,8 @@ describe("SessionManager.moveTo", () => {
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect((await headerOf(oldFile))?.cwd).toBe(cwdA);
 		expect(await Bun.file(spillPath(oldArtifacts, "1")).text()).toBe("saved output");
-		expect(await fsp.readdir(destinationDir)).toEqual(error ? [] : [path.basename(oldFile)]);
+		const visible = (await fsp.readdir(destinationDir)).filter(name => !name.endsWith(".lock"));
+		expect(visible).toEqual(error ? [] : [path.basename(oldFile)]);
 		if (!error) expect(await Bun.file(destination).text()).toBe("another session");
 		await session.close();
 	});

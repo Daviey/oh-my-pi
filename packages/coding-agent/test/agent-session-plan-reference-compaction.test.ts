@@ -92,36 +92,37 @@ describe("AgentSession approved-plan reference re-injection after compaction (is
 		expect(continuation.some(text => text.includes("## Existing Plan"))).toBe(false);
 	});
 
-	// /undo reconcile must recognize the PERSISTED shape of a delivered plan
+	// Branch reconciliation must recognize the PERSISTED shape of a delivered plan
 	// reference: custom messages journal as `custom_message` entries carrying
-	// customType directly, so a scan limited to message-role "custom" entries
-	// would wrongly clear the delivered flag and re-inject the plan.
-	it("does not re-inject the plan reference after an undo that keeps the delivered reference", async () => {
-		const { session, sessionManager, observedCalls } = await createHarness();
+	// customType directly.
+	it("does not re-inject the plan reference after navigating past a turn that keeps the reference", async () => {
+		const { session, sessionManager, mock } = harness.create({
+			agent: { convertToLlm },
+			mock: { handler: () => ({ content: ["done"] }) },
+		});
 
-		const planUrl = "local://undo-kept-plan.md";
-		writePlanFile(sessionManager, planUrl, "# Undo Kept Plan\n");
-		session.setPlanReferencePath(planUrl);
+		const planUrl = "local://branch-kept-plan.md";
+		writeLocalUrl(sessionManager, planUrl, "# Branch Kept Plan\n");
+		session.markPlanReferenceSent();
 
 		await session.prompt("seed turn");
-		// The delivered reference, persisted exactly as #persistMessageEnd
+		// The first prompt delivered it; persisted exactly as #persistMessageEnd
 		// writes it: a custom_message journal entry.
 		sessionManager.appendCustomMessageEntry(
 			"plan-mode-reference",
-			[{ type: "text", text: `Approved plan at ${planUrl}` }],
+			[{ type: "text", text: `Approved plan at ${planUrl}\n<plan path="${planUrl}">` }],
 			true,
 		);
-		session.markPlanReferenceSent();
-		await session.prompt("turn to undo");
+		await session.prompt("seed turn");
 
-		const undo = await session.userUndo(1);
-		expect(undo.ok).toBe(true);
-		// The surviving reference must satisfy the delivered flag: the next
-		// prompt carries the in-context copy exactly once, never a second
-		// injection on top of it (the delivered reference's own rendered
-		// text contains the MUST-read instruction, so count, not absence).
-		await session.prompt("continue after undo");
-		const afterUndo = observedCalls.at(-1)!;
-		expect(afterUndo.messageTexts.filter(text => text.includes("MUST read")).length).toBe(1);
+		// The surviving reference satisfies the delivered flag: the next prompt
+		// carries the in-context copy exactly once, without a second injection.
+		const branch = sessionManager.getBranch();
+		const retainedTurn = branch.findLast(entry => entry.type === "message" && entry.message.role === "user");
+		expect(retainedTurn).toBeDefined();
+		expect((await session.navigateTree(retainedTurn!.id)).cancelled).toBe(false);
+		await session.prompt("continue after branch");
+		const afterBranch = messageTexts(mock.calls.at(-1)!.context.messages);
+		expect(afterBranch.filter(text => text.includes("<plan path=")).length).toBe(1);
 	});
 });

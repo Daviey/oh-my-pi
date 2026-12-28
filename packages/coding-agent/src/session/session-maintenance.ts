@@ -181,6 +181,7 @@ import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" wit
 
 import {
 	type CompactionSettings,
+	cfgCompaction,
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
@@ -4817,8 +4818,16 @@ export class SessionMaintenance {
 		// behind the newest one → zero work, no rewrite); same every-turn,
 		// pre-threshold slot as the stale-result pass.
 		const { stripStaleImages } = cfgCompaction.get(this.#host.settings);
-		const stripResult =
-			stripStaleImages && !this.#usesExperimentalContextManagement() ? await this.dropImages() : undefined;
+		let stripResult: { removed: number; tokensFreed: number } | undefined;
+		if (stripStaleImages && !this.#usesExperimentalContextManagement()) {
+			try {
+				stripResult = await this.dropImages();
+			} catch (error) {
+				logger.warn("Stale-image pruning failed; continuing with context maintenance", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -4830,8 +4839,7 @@ export class SessionMaintenance {
 		// Case 4: Threshold - turn succeeded but context is getting large
 		// Skip if this was an error (non-overflow errors don't have usage data)
 		if (assistantMessage.stopReason === "error") return COMPACTION_CHECK_NONE;
-		const maintenanceTokensFreed =
-			(supersedeResult?.tokensSaved ?? 0) + (stripResult?.tokensFreed ?? 0);
+		const maintenanceTokensFreed = (supersedeResult?.tokensSaved ?? 0) + (stripResult?.tokensFreed ?? 0);
 		// `errorIsFromBeforeCompaction` (computed above) is the general
 		// "this assistant message predates the latest compaction" predicate here,
 		// not just an error-specific one; alias it locally so the threshold intent

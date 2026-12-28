@@ -124,8 +124,20 @@ describe("election state machine (virtual clock)", () => {
 		expect(claimWins({ leaderSessionId: "bbb", leaseUntil: now + 5_000, claimedAt: 2_000 }, local, now)).toBe(false);
 		expect(claimWins({ leaderSessionId: "bbb", leaseUntil: now + 5_000, claimedAt: 500 }, local, now)).toBe(true);
 		expect(claimWins({ leaderSessionId: "aaa", leaseUntil: now + 9_000, claimedAt: 2_000 }, local, now)).toBe(true);
-		expect(claimWins({ leaderSessionId: "bbb", leaseUntil: now + 1, claimedAt: 9_999 }, { ...local, leaseUntil: now - 1 }, now)).toBe(true);
-		expect(claimWins({ leaderSessionId: "aaa", leaseUntil: now + 5_000, claimedAt: 1_000 }, { ...local, leaderSessionId: "bbb" }, now)).toBe(true);
+		expect(
+			claimWins(
+				{ leaderSessionId: "bbb", leaseUntil: now + 1, claimedAt: 9_999 },
+				{ ...local, leaseUntil: now - 1 },
+				now,
+			),
+		).toBe(true);
+		expect(
+			claimWins(
+				{ leaderSessionId: "aaa", leaseUntil: now + 5_000, claimedAt: 1_000 },
+				{ ...local, leaderSessionId: "bbb" },
+				now,
+			),
+		).toBe(true);
 	});
 
 	it("single node with no valid lease claims leader", () => {
@@ -263,16 +275,13 @@ describe("leader election (unix broker, real HubClients)", () => {
 
 		// Exactly one leader AND the loser's lease view agrees with the
 		// winner — the both-optimistic transient doesn't count as settled.
-		const settled = await until(
-			() => {
-				const leaders = [nodeA.electionRole(), nodeB.electionRole()].filter(r => r === "leader");
-				if (leaders.length !== 1) return false;
-				const leader = nodeA.electionRole() === "leader" ? nodeA : nodeB;
-				const loser = leader === nodeA ? nodeB : nodeA;
-				return loser.currentLease()?.leaderSessionId === leader.ownSessionId;
-			},
-			5_000,
-		);
+		const settled = await until(() => {
+			const leaders = [nodeA.electionRole(), nodeB.electionRole()].filter(r => r === "leader");
+			if (leaders.length !== 1) return false;
+			const leader = nodeA.electionRole() === "leader" ? nodeA : nodeB;
+			const loser = leader === nodeA ? nodeB : nodeA;
+			return loser.currentLease()?.leaderSessionId === leader.ownSessionId;
+		}, 5_000);
 		expect(settled).toBe(true);
 		const roles = [nodeA.electionRole(), nodeB.electionRole()];
 		expect(roles.filter(r => r === "leader").length).toBe(1);
@@ -290,7 +299,10 @@ describe("leader election (unix broker, real HubClients)", () => {
 		const { a, b, nodeA, nodeB } = await startPair(socketPath);
 
 		expect(
-			await until(() => [nodeA.electionRole(), nodeB.electionRole()].filter(r => r === "leader").length === 1, 5_000),
+			await until(
+				() => [nodeA.electionRole(), nodeB.electionRole()].filter(r => r === "leader").length === 1,
+				5_000,
+			),
 		).toBe(true);
 		const leaderNodeIsA = nodeA.electionRole() === "leader";
 		const leaderNode = leaderNodeIsA ? nodeA : nodeB;
@@ -399,7 +411,9 @@ describe("graceful abdication", () => {
 			publish: async () => null,
 			request: async () => null,
 			onRequest: () => {},
-			onElection: (h: ((f: HubElectionServerFrame) => void) | null) => { stubClient.handler = h ?? undefined; },
+			onElection: (h: ((f: HubElectionServerFrame) => void) | null) => {
+				stubClient.handler = h ?? undefined;
+			},
 			sendElection: () => {},
 			setStatus: async () => {},
 			onDelivery: () => {},
@@ -410,14 +424,24 @@ describe("graceful abdication", () => {
 		c.attach(stub as unknown as HubClientLike);
 		const deliver = (frame: HubElectionServerFrame) => stubClient.handler!(frame);
 
-		deliver({ type: "leaderClaim", leaderSessionId: "real-leader", leaseUntil: clock.now() + 5_000, claimedAt: clock.now() });
+		deliver({
+			type: "leaderClaim",
+			leaderSessionId: "real-leader",
+			leaseUntil: clock.now() + 5_000,
+			claimedAt: clock.now(),
+		});
 		expect(c.electionStats().claimsSeen).toBe(1);
 		expect(c.electionStats().claimsRejected).toBe(0);
 		expect(c.electionRole()).toBe("member");
 
 		// Late establishment attempt: contender claims AFTER the incumbent
 		// established — loses by earliest-establishment, rejected.
-		deliver({ type: "leaderClaim", leaderSessionId: "contender", leaseUntil: clock.now() + 5_000, claimedAt: clock.now() + 1_000 });
+		deliver({
+			type: "leaderClaim",
+			leaderSessionId: "contender",
+			leaseUntil: clock.now() + 5_000,
+			claimedAt: clock.now() + 1_000,
+		});
 		expect(c.electionStats().claimsSeen).toBe(2);
 		expect(c.electionStats().claimsRejected).toBe(1);
 
@@ -458,7 +482,9 @@ describe("claim-storm quiesce", () => {
 			publish: async () => null,
 			request: async () => null,
 			onRequest: () => {},
-			onElection: (h: ((f: HubElectionServerFrame) => void) | null) => { stubClient.handler = h ?? undefined; },
+			onElection: (h: ((f: HubElectionServerFrame) => void) | null) => {
+				stubClient.handler = h ?? undefined;
+			},
 			sendElection: () => {},
 			setStatus: async () => {},
 			onDelivery: () => {},
@@ -466,7 +492,12 @@ describe("claim-storm quiesce", () => {
 			close: () => {},
 		} as const;
 		// Default throttle (1s) — this is the production guard under test.
-		const c = new ElectionNode("node-c", { ...TIGHT, minClaimIntervalMs: undefined, now: clock.now, schedule: clock.schedule } as ConstructorParameters<typeof ElectionNode>[1]);
+		const c = new ElectionNode("node-c", {
+			...TIGHT,
+			minClaimIntervalMs: undefined,
+			now: clock.now,
+			schedule: clock.schedule,
+		} as ConstructorParameters<typeof ElectionNode>[1]);
 		c.attach(stub as unknown as HubClientLike);
 		const deliver = (frame: HubElectionServerFrame) => stubClient.handler!(frame);
 		const sent: HubElectionClientFrame[] = [];

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { executeRequest } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -122,6 +122,53 @@ describe("correlated request replies", () => {
 		expect(text?.text).toContain("ACK buffered");
 	});
 
+	it("keeps simultaneous requests distinct within the same millisecond", async () => {
+		const registry = AgentRegistry.global();
+		const bus = IrcBus.global();
+		const received = new Map<string, { requestId: string; replyId: string }>();
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			status: "running",
+			session: sessionFor(async msg => {
+				if (msg.replyTo) received.set(msg.body, { requestId: msg.replyTo, replyId: msg.id });
+				return "injected";
+			}),
+		});
+		registry.register({
+			id: "Peer",
+			displayName: "Peer",
+			kind: "main",
+			status: "running",
+			session: sessionFor(async msg => {
+				await bus.send({ from: "Peer", to: "Main", body: msg.body, replyTo: msg.id });
+				return "injected";
+			}),
+		});
+		const realNow = Date.now;
+		Date.now = () => 1_000;
+		try {
+			const results = await Promise.all(
+				["ACK first", "ACK second"].map(message =>
+					executeRequest(
+						{ registry, senderId: "Main", sessionFileHint: null },
+						{ to: "Peer", message, timeoutMs: 1_500 },
+					),
+				),
+			);
+			expect(received.size).toBe(2);
+			expect(results.map(result => result.content.find(item => item.type === "text")?.text)).toEqual(
+				["ACK first", "ACK second"].map(body => {
+					const IDs = received.get(body);
+					return `[${IDs?.replyId}] Peer (reply to ${IDs?.requestId}): ${body}`;
+				}),
+			);
+		} finally {
+			Date.now = realNow;
+		}
+	});
+
 	it("times out when an uncorrelated reply arrives (no replyTo)", async () => {
 		const registry = AgentRegistry.global();
 		const bus = IrcBus.global();
@@ -137,7 +184,7 @@ describe("correlated request replies", () => {
 			displayName: "Peer",
 			kind: "main",
 			status: "running",
-			session: sessionFor(async msg => {
+			session: sessionFor(async () => {
 				// Replies WITHOUT replyTo must not correlate — this is the
 				// exact silent-drop failure the ?replyTo= surface fixes.
 				await bus.send({ from: "Peer", to: "Main", body: "uncorrelated ACK" });

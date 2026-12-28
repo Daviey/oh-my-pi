@@ -156,7 +156,6 @@ import {
 import { chooseFile } from "../../utils/file-dialog";
 import { ResetUsageSelector } from "../../ui/overlays/pickers/reset-usage-selector";
 import { hasRewindPoint, RewindSelector } from "../../ui/overlays/pickers/rewind-selector";
-import { RevertTurnSelector } from "../../ui/overlays/pickers/revert-turn-selector";
 import { SessionAccountSelector } from "../../ui/overlays/pickers/session-account-selector";
 import {
 	SessionSelector,
@@ -780,31 +779,6 @@ export class SelectorController {
 				{ focus: root => firstOfKind(root, "prefs") },
 			);
 		})();
-	}
-
-	showRevertTurnSelector(): void {
-		const turns = this.ctx.session.getUserTurns?.() ?? [];
-		if (turns.length === 0) {
-			this.ctx.showError("No user turns to revert to");
-			return;
-		}
-		this.#showInEditorArea(done =>
-			RevertTurnSelector({
-				turns,
-				onSelect: entryId => {
-					done();
-					void this.ctx.session.userUndoTo(entryId).then(result => {
-						if (result.ok) {
-							this.ctx.rebuildChatFromMessages();
-							this.ctx.showStatus(`Reverted — dropped ${result.droppedTurns} turn(s) (files untouched)`);
-						} else {
-							this.ctx.showError(result.error ?? "Revert failed");
-						}
-					});
-				},
-				onCancel: done,
-			}),
-		);
 	}
 
 	showHistorySearch(): void {

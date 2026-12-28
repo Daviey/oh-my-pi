@@ -1,4 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
@@ -22,6 +23,11 @@ import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings
 
 function coordinationErrorResult(text: string, details: CoordinationDetails): AgentToolResult<CoordinationDetails> {
 	return { content: [{ type: "text", text }], details, isError: true };
+}
+
+export function formatIncoming(msg: IrcMessage): string {
+	const replyTag = msg.replyTo ? ` (reply to ${msg.replyTo})` : "";
+	return `[${msg.id}] ${msg.from}${replyTag}: ${msg.body}`;
 }
 
 /**
@@ -136,7 +142,7 @@ export async function executeSend(
 
 	// Session scope FIRST: session ids are stable across restarts and
 	// machine-wide; pid is a legacy last resort (recycled, host-local).
-		const sessionScoped = parseSessionScope(to);
+	const sessionScoped = parseSessionScope(to);
 	if (sessionScoped) {
 		return sendSessionScoped({
 			senderId,
@@ -153,7 +159,7 @@ export async function executeSend(
 	// Legacy escape hatch only — prefer session:<id> (stable) or
 	// agent://peers discovery. pid exists for old-binary peers that
 	// publish no sessionId.
-		const pidScoped = parsePidScope(to);
+	const pidScoped = parsePidScope(to);
 	if (pidScoped) {
 		return sendPidScoped({
 			senderId,
@@ -263,7 +269,7 @@ export function parseSessionScopeForTest(to: string): { sessionId: string; agent
  *  tool-call length). This is the synchronous half of cross-session RPC;
  *  the reply side is an ordinary `irc send` with `replyTo` set. */
 export async function executeRequest(
-	deps: { registry: AgentRegistry; senderId: string; sessionFileHint?: string | null },
+	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
 	params: { to: string; message: string; timeoutMs?: number; urgent?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { senderId } = deps;
@@ -280,7 +286,7 @@ export async function executeRequest(
 	// short-circuit before any waiting starts. The wire id IS the correlation
 	// id: the replier answers with `replyTo: "<requestId>"` (rendered in the
 	// incoming inject).
-	const requestId = `${senderId}-req-${Date.now()}`;
+	const requestId = `${senderId}-req-${Snowflake.next()}`;
 	const timeoutMs = Math.max(1_000, params.timeoutMs ?? 300_000);
 	const deadline = Date.now() + timeoutMs;
 	const bus = IrcBus.global();
@@ -371,19 +377,14 @@ function parseSessionScope(to: string): { sessionId: string; agentId: string } |
  * ambiguous" — callers that need to distinguish the two use
  * diagnoseProjectNs.
  */
-function resolveProjectNs(
-	remotePeers: Array<Pick<HubRosterRow, "project" | "specialism">>,
-	token: string,
-): string[] {
+function resolveProjectNs(remotePeers: Array<Pick<HubRosterRow, "project" | "specialism">>, token: string): string[] {
 	if (remotePeers.some(row => row.project === token)) return [token];
 	// Specialism: EXACT name wins outright (one unique basename → its
 	// project), even when another specialism merely startsWith it
 	// ("autoreview" vs "autoreview-two" — suffix disambiguation, not
 	// collision). Only when no exact hit exists do we fall through to the
 	// hash-prefix family check, where >1 is ambiguous, never a guess.
-	const exactSpecialism = remotePeers.filter(
-		row => row.specialism !== undefined && row.specialism === token,
-	);
+	const exactSpecialism = remotePeers.filter(row => row.specialism !== undefined && row.specialism === token);
 	if (exactSpecialism.length === 1) return [...new Set(exactSpecialism.map(row => row.project))];
 	const byPrefix = [...new Set(remotePeers.filter(row => row.project.startsWith(token)).map(row => row.project))];
 	if (byPrefix.length === 1) return byPrefix;
@@ -404,13 +405,13 @@ function diagnoseProjectNs(
 	// ("autoreview" vs "autoreview-two" is suffix disambiguation, not a
 	// collision). Only genuine families (≥2 same-basename cwds or a shared
 	// hash prefix) are ambiguous.
-	const exactSpecialism = remotePeers.filter(
-		row => row.specialism !== undefined && row.specialism === token,
-	);
+	const exactSpecialism = remotePeers.filter(row => row.specialism !== undefined && row.specialism === token);
 	if (exactSpecialism.length === 1) return null;
 	const collisions = [
 		...new Set([
-			...remotePeers.filter(row => row.specialism !== undefined && row.specialism.startsWith(token)).map(row => row.project),
+			...remotePeers
+				.filter(row => row.specialism !== undefined && row.specialism.startsWith(token))
+				.map(row => row.project),
 			...remotePeers.filter(row => row.project.startsWith(token)).map(row => row.project),
 		]),
 	];
@@ -431,6 +432,7 @@ function hubRowsToRefs(rows: HubRosterRow[]): AgentRef[] {
 		sessionFile: row.sessionFile ?? null,
 		createdAt: 0,
 		lastActivity: 0,
+		generation: 0,
 	}));
 }
 
@@ -535,9 +537,7 @@ async function sendSystemScoped(deps: {
 		? remotePeers.filter(row => row.agentId !== senderId)
 		: remotePeers.filter(row => row.agentId === agentId);
 	if (!client || roster.length === 0) {
-		const reason = !client
-			? "the system-scope hub is not connected"
-			: `no peer "${agentId}" machine-wide`;
+		const reason = !client ? "the system-scope hub is not connected" : `no peer "${agentId}" machine-wide`;
 		return coordinationErrorResult(`Failed: ${reason}.`, { op: "send", from: senderId, to: `system:${agentId}` });
 	}
 	const hubMessage = {
@@ -554,12 +554,11 @@ async function sendSystemScoped(deps: {
 	const results =
 		result?.results ?? targets.map(entry => ({ to: entry.agentId, ok: false, error: "hub publish failed" }));
 	const delivered = results.filter(entry => entry.ok);
-	const text =
-		isBroadcast
-			? `Broadcast delivered to ${delivered.length} of ${targets.length} peer(s) machine-wide.`
-			: delivered.length > 0
-				? `Delivered to ${agentId} (${targets.length} session${targets.length === 1 ? "" : "s"}).`
-				: `Failed: ${results[0]?.error ?? "hub publish failed"}.`;
+	const text = isBroadcast
+		? `Broadcast delivered to ${delivered.length} of ${targets.length} peer(s) machine-wide.`
+		: delivered.length > 0
+			? `Delivered to ${agentId} (${targets.length} session${targets.length === 1 ? "" : "s"}).`
+			: `Failed: ${results[0]?.error ?? "hub publish failed"}.`;
 	return {
 		content: [{ type: "text", text }],
 		details: { op: "send", from: senderId, to: `system:${agentId}`, receipts: [] },
@@ -601,7 +600,14 @@ async function sendPidScoped(deps: {
 	const result = await client.publish(hubMessage, [{ project: row.project, agentId, pid }]);
 	const ok = result?.results.some(entry => entry.ok) ?? false;
 	return {
-		content: [{ type: "text", text: ok ? `Delivered to ${agentId} (pid ${pid}).` : `Failed: ${result?.results[0]?.error ?? "hub publish failed"}.` }],
+		content: [
+			{
+				type: "text",
+				text: ok
+					? `Delivered to ${agentId} (pid ${pid}).`
+					: `Failed: ${result?.results[0]?.error ?? "hub publish failed"}.`,
+			},
+		],
 		details: { op: "send", from: senderId, to: `pid:${pid}:${agentId}`, receipts: [] },
 		isError: !ok,
 	};
@@ -621,7 +627,9 @@ async function sendSessionScoped(deps: {
 	const client = currentHubClient();
 	const row = remotePeers.find(candidate => candidate.sessionId === sessionId && candidate.agentId === agentId);
 	if (!client || !row) {
-		const reason = !client ? "the system-scope hub is not connected" : `no session "${agentId}" with sessionId ${sessionId}`;
+		const reason = !client
+			? "the system-scope hub is not connected"
+			: `no session "${agentId}" with sessionId ${sessionId}`;
 		return coordinationErrorResult(`Failed: ${reason}.`, {
 			op: "send",
 			from: senderId,
@@ -640,7 +648,15 @@ async function sendSessionScoped(deps: {
 	const results = result?.results ?? [{ to: agentId, ok: false, error: "hub publish failed" }];
 	const delivered = results.filter(entry => entry.ok);
 	return {
-		content: [{ type: "text", text: delivered.length > 0 ? `Delivered to session ${sessionId}.` : `Failed: ${results[0]?.error ?? "hub publish failed"}.` }],
+		content: [
+			{
+				type: "text",
+				text:
+					delivered.length > 0
+						? `Delivered to session ${sessionId}.`
+						: `Failed: ${results[0]?.error ?? "hub publish failed"}.`,
+			},
+		],
 		details: { op: "send", from: senderId, to: `session:${sessionId}`, receipts: [] },
 		isError: delivered.length === 0,
 	};
@@ -670,7 +686,12 @@ export function resetForumForTests(): void {
 
 /** Channel census from the ingest buffers: what forums exist, how active,
  *  who's talking — self-forming channels must be discoverable. */
-export function listForums(): Array<{ channel: string; messages: number; participants: string[]; lastActivity: number }> {
+export function listForums(): Array<{
+	channel: string;
+	messages: number;
+	participants: string[];
+	lastActivity: number;
+}> {
 	const out: Array<{ channel: string; messages: number; participants: string[]; lastActivity: number }> = [];
 	for (const [channel, log] of forumLog) {
 		if (log.length === 0) continue;
@@ -731,14 +752,22 @@ let boardLiveSessions: Set<string> | null = null;
 
 /** hub-manager calls this on every roster pull (sends, peerDirectory). */
 export function ingestHubRoster(rows: { sessionId?: string }[]): void {
-	boardLiveSessions = new Set(rows.map(r => r.sessionId).filter((id): id is string => typeof id === "string" && id.length > 0));
+	boardLiveSessions = new Set(
+		rows.map(r => r.sessionId).filter((id): id is string => typeof id === "string" && id.length > 0),
+	);
 }
 
 /** Compact full-state body for leader re-sync broadcasts (ompscope and
  *  late joiners fold op:"state" wholesale). */
 export function boardStateBody(): string {
 	const items = boardItemsFromLog().map(i => ({
-		id: i.id, title: i.title, owner: i.owner, ownerSessionId: i.ownerSessionId, status: i.status, postedAt: i.postedAt, claimTs: i.claimTs,
+		id: i.id,
+		title: i.title,
+		owner: i.owner,
+		ownerSessionId: i.ownerSessionId,
+		status: i.status,
+		postedAt: i.postedAt,
+		claimTs: i.claimTs,
 	}));
 	return JSON.stringify({ board: true, op: "state", items });
 }
@@ -748,8 +777,20 @@ function boardItemsFromLog(): BoardItem[] {
 	let stateTs = -Infinity;
 	for (const frame of forumLog.get(BOARD_CHANNEL) ?? []) {
 		let parsed: {
-			board?: boolean; op?: string; id?: string; title?: string; owner?: string;
-			items?: Array<{ id: string; title?: string; owner?: string; ownerSessionId?: string; status?: string; postedAt?: number; claimTs?: number }>;
+			board?: boolean;
+			op?: string;
+			id?: string;
+			title?: string;
+			owner?: string;
+			items?: Array<{
+				id: string;
+				title?: string;
+				owner?: string;
+				ownerSessionId?: string;
+				status?: string;
+				postedAt?: number;
+				claimTs?: number;
+			}>;
 		};
 		try {
 			parsed = JSON.parse(frame.body);
@@ -782,7 +823,13 @@ function boardItemsFromLog(): BoardItem[] {
 		}
 		if (!parsed.id) continue;
 		if (parsed.op === "post" && parsed.title) {
-			items.set(parsed.id, { id: parsed.id, title: parsed.title, status: "open", postedAt: frame.ts, lastTouch: frame.ts });
+			items.set(parsed.id, {
+				id: parsed.id,
+				title: parsed.title,
+				status: "open",
+				postedAt: frame.ts,
+				lastTouch: frame.ts,
+			});
 		} else {
 			const item = items.get(parsed.id);
 			if (!item) continue;
@@ -835,7 +882,7 @@ function boardItemsFromLog(): BoardItem[] {
 
 /** Post/claim/release/done ops. Publishing is a forum post; state comes back via ingest. */
 export async function executeBoardOp(
-	deps: { registry: AgentRegistry; senderId: string; sessionFileHint?: string | null },
+	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
 	params: { op: "post" | "claim" | "done" | "release"; title?: string; itemId?: string },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { senderId } = deps;
@@ -851,12 +898,23 @@ export async function executeBoardOp(
 	}
 	const body =
 		params.op === "post"
-			? JSON.stringify({ board: true, op: "post", id: `w${Date.now().toString(36)}`, title: params.title, ts: Date.now() })
+			? JSON.stringify({
+					board: true,
+					op: "post",
+					id: `w${Date.now().toString(36)}`,
+					title: params.title,
+					ts: Date.now(),
+				})
 			: JSON.stringify({ board: true, op: params.op, id: params.itemId, owner: senderId, ts: Date.now() });
 	try {
 		await client.forumPublish(BOARD_CHANNEL, body);
 		return {
-			content: [{ type: "text", text: params.op === "post" ? `Work item posted to the board.` : `Board item ${params.op} broadcast.` }],
+			content: [
+				{
+					type: "text",
+					text: params.op === "post" ? `Work item posted to the board.` : `Board item ${params.op} broadcast.`,
+				},
+			],
 			details: detail,
 			isError: false,
 		};
@@ -890,7 +948,7 @@ export function executeForumRead(channel: string): ForumFrame[] {
 
 /** Post to a self-forming forum channel via the hub client. */
 export async function executeForumPost(
-	deps: { registry: AgentRegistry; senderId: string; sessionFileHint?: string | null },
+	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
 	params: { channel: string; message: string; inReplyTo?: string },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { senderId } = deps;
@@ -931,7 +989,9 @@ export async function peerDirectory(): Promise<{
 	leaderSessionId: string | null;
 	/** Election telemetry since hub attach — split-brain triage at a glance. */
 	electionStats?: { claimsSeen: number; claimsRejected: number; abdicationsSeen: number; roleFlips: number };
-	peers: Array<Pick<HubRosterRow, "agentId" | "project" | "status" | "pid" | "sessionId" | "specialism" | "role" | "lastSeen">>;
+	peers: Array<
+		Pick<HubRosterRow, "agentId" | "project" | "status" | "pid" | "sessionId" | "specialism" | "role" | "lastSeen">
+	>;
 } | null> {
 	// null when the hub is disabled OR disconnected — same signal; callers
 	// should surface "hub unavailable" and not loop; {peers: []} means

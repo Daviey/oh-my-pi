@@ -20,18 +20,15 @@
  *                                    nobody matches produces no row and the
  *                                    sender's request times out (null),
  *                                    mirroring the unix miss path.
- * - `hub/<area>/presence/<agentId>`  RETAINED HubRosterEntry snapshot; an
- *                                    empty payload clears; the LWT publishes
- *                                    that same empty payload, so an unclean
- *                                    death still clears the roster promptly.
- *                                    Same-id peers share the agentId-keyed
- *                                    topic (agent ids repeat across
- *                                    processes): last writer's snapshot is
- *                                    what new subscribers retain-see; live
- *                                    presence publishes still reach everyone.
+ * - `hub/<area>/presence/<agentId>:<sessionId>` RETAINED HubRosterEntry
+ *                                    snapshot; an empty payload clears; the
+ *                                    LWT publishes that same empty payload.
+ *                                    The session id is unique per endpoint;
+ *                                    processes without a valid session mint
+ *                                    a random per-process UUID instead.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc-types";
 import type * as MqttModule from "mqtt";
 import { resolveHubArea } from "../../hub/settings";
 import {
@@ -67,15 +64,29 @@ export function hubForumTopic(area: string, channel: string): string {
 	return `hub/${area}/forums/${channel}`;
 }
 
-/** Presence topic for one agent under an area. Keyed by (agentId, pid) —
- *  every process owns its own retained slot, so a same-id peer's exit clear
- *  (empty payload / LWT) cannot wipe this one's roster row. The pid rides
- *  the SAME topic segment (`<agentId>:<pid>`), keeping the single-level
- *  `presence/+` wildcard subscription intact. */
-export function hubPresenceTopic(area: string, agentId: string, pid: number): string {
-	return `hub/${area}/presence/${agentId}:${pid}`;
+/** Presence topic for one endpoint under an area. A session id keeps the
+ *  retained slot distinct even when agentId and pid collide across hosts.
+ *  Numeric endpoint ids construct legacy pid topics only (for old retained
+ *  rows/fixtures); new connections MUST pass their session/instance UUID. */
+export function hubPresenceTopic(area: string, agentId: string, endpointId: string | number): string {
+	return `hub/${area}/presence/${agentId}:${endpointId}`;
 }
 
+/** Session ids accepted as MQTT endpoint tokens: UUIDs plus existing
+ * session ids accepted by agent-url.ts (hex and hyphen only). */
+function isUsableEndpointSessionId(sessionId: string | undefined): sessionId is string {
+	return typeof sessionId === "string" && /^[0-9a-fA-F-]{1,128}$/.test(sessionId);
+}
+
+/** MQTT has no host-local PID namespace. Reject every legacy PID-only
+ * target: neither retained presence nor a new frame can prove which host
+ * owns that number during a rolling upgrade. Session addressing retains
+ * compatibility with older MQTT peers, and this file assigns a process UUID
+ * to remote peers that have no real session id. */
+function safeMqttTargetMatches(target: HubTarget, entry: HubAgentIdentity): boolean {
+	if (typeof target.pid === "number" && target.sessionId === undefined) return false;
+	return hubTargetMatches(target, entry);
+}
 /** How long any single client operation may take before failing open. */
 const REQUEST_TIMEOUT_MS = 2_000;
 
@@ -103,7 +114,7 @@ export type MqttConnectResult = MqttLikeClient | null;
 export interface MqttConnectArgs {
 	/** Broker URL (userinfo already resolved into username/password). */
 	url: string;
-	/** Unique per-process client id: omp-<area>-<agentId>-<pid>. */
+	/** Area-unique endpoint id: omp-<area>-<agentId>-<sessionId>. */
 	clientId: string;
 	username: string;
 	password?: string;
@@ -119,9 +130,7 @@ export interface MqttConnectArgs {
 export let mqttConnectFactory: (args: MqttConnectArgs) => Promise<MqttConnectResult> = mqttConnectDefault;
 
 /** Replace the connect factory; null restores the default. */
-export function setMqttConnectFactory(
-	factory: ((args: MqttConnectArgs) => Promise<MqttConnectResult>) | null,
-): void {
+export function setMqttConnectFactory(factory: ((args: MqttConnectArgs) => Promise<MqttConnectResult>) | null): void {
 	mqttConnectFactory = factory ?? mqttConnectDefault;
 }
 
@@ -179,6 +188,10 @@ interface AckWaiter {
 
 /** One process's MQTT presence in a named hub area. */
 export class MqttHubClient implements HubClientLike {
+	/** Process-lifetime endpoint token, reused across hub-manager reconnects. */
+	static #anonymousEndpointId: string | undefined;
+	/** Session identity or the process fallback retained for this retry cycle. */
+	readonly #endpointId: string;
 	#client: MqttLikeClient | null = null;
 	#frames = new FrameStream();
 	#acks = new Map<string, AckWaiter>();
@@ -205,16 +218,23 @@ export class MqttHubClient implements HubClientLike {
 	readonly area: string;
 	readonly url: string;
 
-	private constructor(area: string, url: string) {
+	private constructor(area: string, url: string, identity: HubAgentIdentity) {
 		this.area = area;
 		this.url = url;
+		this.#endpointId = isUsableEndpointSessionId(identity.sessionId)
+			? identity.sessionId
+			: (MqttHubClient.#anonymousEndpointId ??= globalThis.crypto.randomUUID());
 	}
 
 	/**
 	 * Connect to the area's topics and announce this process. Resolves null
 	 * (fail closed) when credentials are absent or the broker refuses.
 	 */
-	static async connect(options: { url: string; area: string; identity: HubAgentIdentity }): Promise<MqttHubClient | null> {
+	static async connect(options: {
+		url: string;
+		area: string;
+		identity: HubAgentIdentity;
+	}): Promise<MqttHubClient | null> {
 		const area = resolveHubArea(options.area);
 		const url = options.url.trim();
 		const { username, password } = resolveMqttCredentials(url);
@@ -224,19 +244,20 @@ export class MqttHubClient implements HubClientLike {
 			);
 			return null;
 		}
-		const identity = { ...options.identity };
-		const client = new MqttHubClient(area, url);
+		const client = new MqttHubClient(area, url, options.identity);
+		const identity = { ...options.identity, sessionId: client.#endpointId };
 		return (await client.#start(username, password, identity)) ? client : null;
 	}
 
 	/** Wire the live client: subscriptions, presence, frame routing. */
 	async #start(username: string, password: string | undefined, identity: HubAgentIdentity): Promise<boolean> {
-		const presenceTopic = hubPresenceTopic(this.area, identity.agentId, identity.pid);
+		const endpointId = identity.sessionId!;
+		const presenceTopic = hubPresenceTopic(this.area, identity.agentId, endpointId);
 		let connected: MqttConnectResult;
 		try {
 			connected = await mqttConnectFactory({
 				url: this.url,
-				clientId: `omp-${this.area}-${identity.agentId}-${identity.pid}`,
+				clientId: `omp-${this.area}-${identity.agentId}-${endpointId}`,
 				username,
 				password,
 				willTopic: presenceTopic,
@@ -267,7 +288,10 @@ export class MqttHubClient implements HubClientLike {
 			await connected.subscribeAsync(`hub/${this.area}/presence/+`, { qos: 1 });
 			// Retained last-frame-per-forum-channel (late-joiner context).
 			await connected.subscribeAsync(`hub/${this.area}/forums/+`, { qos: 1 });
-			await connected.publishAsync(presenceTopic, JSON.stringify({ ...identity, lastSeen: Date.now() }), { qos: 1, retain: true });
+			await connected.publishAsync(presenceTopic, JSON.stringify({ ...identity, lastSeen: Date.now() }), {
+				qos: 1,
+				retain: true,
+			});
 			this.#startHeartbeat(presenceTopic);
 		} catch (error) {
 			logger.warn("hub mqtt: setup failed", { error: errorMessage(error) });
@@ -310,7 +334,17 @@ export class MqttHubClient implements HubClientLike {
 		this.#acks.set(id, waiter);
 		this.#selfPublishes.add(id);
 		void client
-			.publishAsync(hubFramesTopic(this.area), encodeFrame({ type: "publish", msg: stampSenderSession(msg, this.#identity), targets, fromProject: this.#identity?.project, urgent: msg.urgent }), { qos: 1 })
+			.publishAsync(
+				hubFramesTopic(this.area),
+				encodeFrame({
+					type: "publish",
+					msg: stampSenderSession(msg, this.#identity),
+					targets,
+					fromProject: this.#identity?.project,
+					urgent: msg.urgent,
+				}),
+				{ qos: 1 },
+			)
 			.catch(() => {
 				// leave the timer to fail the request
 			});
@@ -323,7 +357,11 @@ export class MqttHubClient implements HubClientLike {
 	 * {@link onRequest} handler matches answer with a `reply` frame keyed by
 	 * the correlation id. Null on timeout (no answering peer).
 	 */
-	async request(msg: IrcMessage, targets: HubTarget[], timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS): Promise<HubRequestResult | null> {
+	async request(
+		msg: IrcMessage,
+		targets: HubTarget[],
+		timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+	): Promise<HubRequestResult | null> {
 		const client = this.#client;
 		if (!client || this.#closed) return null;
 		const id = `rpc-${globalThis.crypto.randomUUID()}`;
@@ -335,7 +373,19 @@ export class MqttHubClient implements HubClientLike {
 		timer.unref?.();
 		this.#rpcWaits.set(id, { resolve, timer });
 		try {
-			await client.publishAsync(hubFramesTopic(this.area), encodeFrame({ type: "request", id, msg: stampSenderSession(msg, this.#identity), targets, timeoutMs, fromProject: this.#identity?.project, urgent: msg.urgent }), { qos: 1 });
+			await client.publishAsync(
+				hubFramesTopic(this.area),
+				encodeFrame({
+					type: "request",
+					id,
+					msg: stampSenderSession(msg, this.#identity),
+					targets,
+					timeoutMs,
+					fromProject: this.#identity?.project,
+					urgent: msg.urgent,
+				}),
+				{ qos: 1 },
+			);
 		} catch {
 			this.#rpcWaits.delete(id);
 			clearTimeout(timer);
@@ -362,7 +412,11 @@ export class MqttHubClient implements HubClientLike {
 		// sentTs: our sender clock at transmit (skew-guard input alongside
 		// the unix broker's brokerTs fan-out stamp).
 		void client
-			.publishAsync(hubFramesTopic(this.area), encodeFrame({ ...frame, from: this.#identity?.agentId, sentTs: Date.now() }), { qos: 1 })
+			.publishAsync(
+				hubFramesTopic(this.area),
+				encodeFrame({ ...frame, from: this.#identity?.agentId, sentTs: Date.now() }),
+				{ qos: 1 },
+			)
 			.catch(() => {
 				// best-effort broadcast; the next claim/beat retries
 			});
@@ -388,18 +442,14 @@ export class MqttHubClient implements HubClientLike {
 		const echoKey = `${frame.from}|${frame.fromSessionId ?? ""}|${frame.channel}|${frame.ts}|${frame.body}`;
 		this.#selfForumEcho.add(echoKey);
 		const encoded = encodeFrame(frame);
-		void client
-			.publishAsync(hubFramesTopic(this.area), encoded, { qos: 1 })
-			.catch(() => {
-				// best-effort broadcast; the caller re-posts if it mattered
-			});
+		void client.publishAsync(hubFramesTopic(this.area), encoded, { qos: 1 }).catch(() => {
+			// best-effort broadcast; the caller re-posts if it mattered
+		});
 		// Retained last-frame slot for this channel: late joiners get one
 		// frame of context. Retained until the next post overwrites it.
-		void client
-			.publishAsync(hubForumTopic(this.area, channel), encoded, { qos: 1, retain: true })
-			.catch(() => {
-				// best-effort context; the live frames topic carries the post
-			});
+		void client.publishAsync(hubForumTopic(this.area, channel), encoded, { qos: 1, retain: true }).catch(() => {
+			// best-effort context; the live frames topic carries the post
+		});
 	}
 
 	/** Subscribe to forum broadcasts; the returned function unsubscribes.
@@ -467,7 +517,10 @@ export class MqttHubClient implements HubClientLike {
 			}
 			stuckChecks = 0;
 			void client
-				.publishAsync(presenceTopic, JSON.stringify({ ...identity, lastSeen: Date.now() }), { qos: 1, retain: true })
+				.publishAsync(presenceTopic, JSON.stringify({ ...identity, lastSeen: Date.now() }), {
+					qos: 1,
+					retain: true,
+				})
 				.catch(() => {
 					// best-effort: the next interval retries
 				});
@@ -484,10 +537,14 @@ export class MqttHubClient implements HubClientLike {
 		if (activity === undefined) delete identity.activity;
 		else identity.activity = activity;
 		try {
-			await client.publishAsync(hubPresenceTopic(this.area, identity.agentId, identity.pid), JSON.stringify(identity), {
-				qos: 1,
-				retain: true,
-			});
+			await client.publishAsync(
+				hubPresenceTopic(this.area, identity.agentId, identity.sessionId!),
+				JSON.stringify(identity),
+				{
+					qos: 1,
+					retain: true,
+				},
+			);
 		} catch {
 			// best-effort: the next status flip republishes
 		}
@@ -522,10 +579,14 @@ export class MqttHubClient implements HubClientLike {
 		if (!client || !identity) return;
 		void (async () => {
 			try {
-				await client.publishAsync(hubPresenceTopic(this.area, identity.agentId, identity.pid), Buffer.alloc(0), {
-					qos: 1,
-					retain: true,
-				});
+				await client.publishAsync(
+					hubPresenceTopic(this.area, identity.agentId, identity.sessionId!),
+					Buffer.alloc(0),
+					{
+						qos: 1,
+						retain: true,
+					},
+				);
 			} catch {
 				// best-effort clear; the LWT covers an unclean death
 			}
@@ -549,31 +610,27 @@ export class MqttHubClient implements HubClientLike {
 		if (topic.startsWith(`hub/${this.area}/presence/`)) this.#onPresence(topic, payload);
 	}
 
-	/** Merge one retained/live presence publish into the roster map. Rows are
-	 *  keyed by (agentId, pid) — several processes share one agent id (every
-	 *  process's main agent is "Main"), and each owns its own retained slot,
-	 *  so the map holds one row per process exactly like the unix broker's
-	 *  per-connection roster. The entry's own payload is authoritative; the
-	 *  topic suffix only keys the delete on empty (clear) payloads. */
+	/** Merge one retained/live presence publish into the roster map. New slots
+	 *  are keyed by (agentId, sessionId). A numeric legacy suffix keys old
+	 *  rows during rolling upgrades; a new-format row never aliases that
+	 *  legacy identity even if its session payload is malformed. */
 	#onPresence(topic: string, payload: Buffer): void {
 		const suffix = topic.slice(`hub/${this.area}/presence/`.length);
 		const identity = this.#identity;
 		if (!suffix || !identity) return;
 		if (payload.length === 0) {
-			// Peer goodbye (clean close or LWT) — clears only the dying
-			// process's own slot: the topic is (agentId, pid)-keyed, so a
-			// same-id peer's clear cannot wipe this row. Our own clear cannot
-			// arrive here: close() detaches #identity before publishing it.
+			// Peer goodbye (clean close or LWT) clears only its own endpoint.
 			this.#roster.delete(suffix);
 			return;
 		}
 		try {
 			const entry = JSON.parse(payload.toString("utf8")) as HubRosterEntry;
 			if (typeof entry?.agentId !== "string" || !entry.agentId) return;
-			// Self-exclusion is (agentId, pid) exact: a same-id peer from
-			// another process stays visible, like the unix roster.
-			if (entry.agentId === identity.agentId && entry.pid === identity.pid) return;
-			this.#roster.set(`${entry.agentId}:${entry.pid}`, entry);
+			if (entry.agentId === identity.agentId && entry.sessionId === identity.sessionId) return;
+			if (!suffix.startsWith(`${entry.agentId}:`)) return;
+			const endpointId = suffix.slice(entry.agentId.length + 1);
+			if (!endpointId || (!/^\d+$/.test(endpointId) && !isUsableEndpointSessionId(endpointId))) return;
+			this.#roster.set(suffix, entry);
 		} catch {
 			// malformed presence: ignore, keep the last known snapshot
 		}
@@ -640,8 +697,8 @@ export class MqttHubClient implements HubClientLike {
 	}
 
 	/** Receive-side addressing: MQTT has no broker-side fan-out, so every
-	 *  area peer sees every publish frame and must decide locally, exactly
-	 *  like the unix broker's target matcher (agentId + optional pid). */
+	 *  area peer decides locally. Bare agent/project and session addressing
+	 *  retain legacy behavior; a PID-only target is never host-unique. */
 	#onPeerPublish(frame: Extract<HubClientFrame, { type: "publish" }>): void {
 		const identity = this.#identity;
 		if (!identity) return;
@@ -658,7 +715,11 @@ export class MqttHubClient implements HubClientLike {
 				? { ...target, project: frame.fromProject }
 				: target,
 		);
-		const matched = [...new Set(resolved.filter(target => target && hubTargetMatches(target, identity)).map(target => target.agentId))];
+		const matched = [
+			...new Set(
+				resolved.filter(target => target && safeMqttTargetMatches(target, identity)).map(target => target.agentId),
+			),
+		];
 		if (matched.length === 0) return;
 		this.#deliveries?.(frame.msg);
 		const client = this.#client;
@@ -671,7 +732,7 @@ export class MqttHubClient implements HubClientLike {
 			});
 	}
 
-	/** Receive-side addressing for requests (same matcher as publish): the
+	/** Receive-side request addressing (same safety rules as publish): the
 	 *  handler's answer goes back on the frames topic keyed by correlation
 	 *  id. A null/throwing handler declines — no reply frame is published. */
 	#onPeerRequest(frame: Extract<HubClientFrame, { type: "request" }>): void {
@@ -684,7 +745,7 @@ export class MqttHubClient implements HubClientLike {
 				? { ...target, project: frame.fromProject }
 				: target,
 		);
-		const matched = resolved.some(target => target && hubTargetMatches(target, identity));
+		const matched = resolved.some(target => target && safeMqttTargetMatches(target, identity));
 		if (!matched) return;
 		void (async () => {
 			let answer: IrcMessage | null = null;
@@ -708,7 +769,12 @@ export class MqttHubClient implements HubClientLike {
 			try {
 				await client.publishAsync(
 					hubFramesTopic(this.area),
-					encodeFrame({ type: "reply", id: frame.id, from: identity.agentId, msg: stampSenderSession(answer, identity) }),
+					encodeFrame({
+						type: "reply",
+						id: frame.id,
+						from: identity.agentId,
+						msg: stampSenderSession(answer, identity),
+					}),
 					{ qos: 1 },
 				);
 			} catch {

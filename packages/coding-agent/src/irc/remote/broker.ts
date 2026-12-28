@@ -219,8 +219,6 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 	options.onListening?.();
 	logger.debug("hub broker: listening", { socketPath });
 
-
-
 	const connections = new Set<ClientConn>();
 	// Request/reply RPC: requester connections keyed by correlation id, with
 	// TTL cleanup. Stateless-per-frame otherwise: the request frame carries
@@ -270,7 +268,8 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 		}
 		// Respect the in-memory cap per channel after replay.
 		for (const entry of forumBacklog.values()) {
-			if (entry.frames.length > FORUM_BACKLOG_LIMIT) entry.frames.splice(0, entry.frames.length - FORUM_BACKLOG_LIMIT);
+			if (entry.frames.length > FORUM_BACKLOG_LIMIT)
+				entry.frames.splice(0, entry.frames.length - FORUM_BACKLOG_LIMIT);
 		}
 	}
 	loadBacklogFile();
@@ -287,7 +286,11 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 		// Lazy purge: drop channels whose buffers have been empty too long.
 		const now = Date.now();
 		for (const [channel, candidate] of forumBacklog) {
-			if (candidate.frames.length === 0 && candidate.emptySince !== Infinity && now - candidate.emptySince > FORUM_BACKLOG_EMPTY_TTL_MS) {
+			if (
+				candidate.frames.length === 0 &&
+				candidate.emptySince !== Infinity &&
+				now - candidate.emptySince > FORUM_BACKLOG_EMPTY_TTL_MS
+			) {
 				forumBacklog.delete(channel);
 			}
 		}
@@ -393,7 +396,11 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 				}
 				if (senderSessionId) break;
 			}
-			const stamped: ForumFrame = { ...frame, from: senderAgentId, ...(senderSessionId ? { fromSessionId: senderSessionId } : {}) };
+			const stamped: ForumFrame = {
+				...frame,
+				from: senderAgentId,
+				...(senderSessionId ? { fromSessionId: senderSessionId } : {}),
+			};
 			recordForumFrame(stamped);
 			for (const targetConn of connections) {
 				if (targetConn === conn) continue;
@@ -407,7 +414,8 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 					targetConn.channels.size > 0 &&
 					stamped.channel !== BOARD_ALWAYS_CHANNEL &&
 					!targetConn.channels.has(stamped.channel)
-				) continue;
+				)
+					continue;
 				try {
 					send(targetConn, stamped);
 				} catch {
@@ -456,7 +464,7 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 						...(entry.specialism ? { specialism: String(entry.specialism).slice(0, 120) } : {}),
 					};
 					conn.agents.add(normalized.agentId);
-				conn.project = normalized.project;
+					conn.project = normalized.project;
 					const key = rosterKey(normalized.project, normalized.agentId);
 					let records = rosterByAgent.get(key);
 					if (!records) {
@@ -496,8 +504,7 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 				// carries a bare agentId, which is unique only within the sender.
 				// The activity gist rides along (debounced by the sender); the
 				// broker overwrites on receipt — no history, no interpretation.
-				const nextActivity =
-					typeof frame.activity === "string" ? frame.activity.slice(0, 120) : undefined;
+				const nextActivity = typeof frame.activity === "string" ? frame.activity.slice(0, 120) : undefined;
 				const nextSessionId = typeof frame.sessionId === "string" ? frame.sessionId : undefined;
 				for (const records of rosterByAgent.values()) {
 					for (const record of records) {
@@ -564,7 +571,7 @@ export async function startHubBroker(options: HubBrokerOptions): Promise<void> {
 						return { to: agentId, ok: false, error: "unknown-agent" as const };
 					}
 					// Roster proved the peer exists but every holder is the sender's
-						// own conn → wrong-namespace style miss, not unknown.
+					// own conn → wrong-namespace style miss, not unknown.
 					if (conns.size === 0) {
 						return { to: agentId, ok: false, error: "project-mismatch" as const };
 					}

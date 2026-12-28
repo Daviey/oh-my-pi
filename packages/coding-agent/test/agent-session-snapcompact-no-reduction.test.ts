@@ -147,11 +147,16 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 	};
 	const originalAgentDir = getAgentDir();
 	let tempDir: TempDir | undefined;
+	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {
 		setAgentDir(originalAgentDir);
 		// The model registry opened `<agentDir>/models.db`; Windows cannot delete an open database.
 		closeModelCache();
+		// Dispose while the temp dir still exists: after removal, the exit record's
+		// append cannot re-acquire the session file's lock, the failure latches, and
+		// `close()` rethrows it. This harness afterEach runs before the shared one.
+		for (const session of sessions.splice(0)) await session.dispose();
 		await tempDir?.remove();
 	});
 
@@ -205,6 +210,7 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 			...(thresholdTokens === undefined ? {} : { "compaction.thresholdTokens": thresholdTokens }),
 		};
 		const session = harness.create(SONNET, settings, { sessionManager, streamFn: mockStream() });
+		sessions.push(session);
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		return session;
 	}

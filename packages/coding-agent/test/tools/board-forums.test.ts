@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	boardStateBody,
 	executeBoardOp,
-	executeForumRead,
 	executeSend,
 	ingestForumFrame,
 	ingestHubRoster,
@@ -24,9 +23,17 @@ describe("work board (forum-channel backed)", () => {
 	});
 
 	it("derives item state from the ingest stream: post → claim → done", () => {
-		frame({ channel: "board", body: JSON.stringify({ board: true, op: "post", id: "w1", title: "fix routing" }), ts: 1 });
+		frame({
+			channel: "board",
+			body: JSON.stringify({ board: true, op: "post", id: "w1", title: "fix routing" }),
+			ts: 1,
+		});
 		frame({ channel: "board", body: JSON.stringify({ board: true, op: "claim", id: "w1", owner: "Main" }), ts: 2 });
-		frame({ channel: "board", body: JSON.stringify({ board: true, op: "post", id: "w2", title: "ship docs" }), ts: 3 });
+		frame({
+			channel: "board",
+			body: JSON.stringify({ board: true, op: "post", id: "w2", title: "ship docs" }),
+			ts: 3,
+		});
 		const out = renderBoard();
 		expect(out).toContain("CLAIMED");
 		expect(out).toContain("w1");
@@ -63,42 +70,117 @@ describe("board liveness + state snapshots", () => {
 	});
 
 	it("claims key on fromSessionId: two Mains are distinct owners", () => {
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-1", body: JSON.stringify({ board: true, op: "post", id: "k1", title: "t" }), ts: 1 });
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-2", body: JSON.stringify({ board: true, op: "claim", id: "k1", owner: "Main" }), ts: 2 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-1",
+			body: JSON.stringify({ board: true, op: "post", id: "k1", title: "t" }),
+			ts: 1,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-2",
+			body: JSON.stringify({ board: true, op: "claim", id: "k1", owner: "Main" }),
+			ts: 2,
+		});
 		ingestHubRoster([{ sessionId: "sess-1" }]); // sess-2 gone
 		const board = renderBoard();
 		expect(board).toContain("OPEN"); // sess-2's claim reaped
 	});
 
 	it("claimed item whose owner session is live stays claimed", () => {
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-1", body: JSON.stringify({ board: true, op: "post", id: "k2", title: "t" }), ts: 1 });
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-1", body: JSON.stringify({ board: true, op: "claim", id: "k2", owner: "Main" }), ts: 2 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-1",
+			body: JSON.stringify({ board: true, op: "post", id: "k2", title: "t" }),
+			ts: 1,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-1",
+			body: JSON.stringify({ board: true, op: "claim", id: "k2", owner: "Main" }),
+			ts: 2,
+		});
 		ingestHubRoster([{ sessionId: "sess-1" }]);
 		expect(renderBoard()).toContain("CLAIMED");
 	});
 
 	it("done items are never reaped", () => {
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-1", body: JSON.stringify({ board: true, op: "post", id: "k3", title: "t" }), ts: 1 });
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-1", body: JSON.stringify({ board: true, op: "done", id: "k3", owner: "Main" }), ts: 2 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-1",
+			body: JSON.stringify({ board: true, op: "post", id: "k3", title: "t" }),
+			ts: 1,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-1",
+			body: JSON.stringify({ board: true, op: "done", id: "k3", owner: "Main" }),
+			ts: 2,
+		});
 		ingestHubRoster([]); // owner gone
 		expect(renderBoard()).toContain("DONE");
 		expect(renderBoard()).not.toContain("OPEN");
 	});
 
 	it("state snapshot replaces all items, older replays ignored", () => {
-		frame({ channel: "board", from: "leader", body: JSON.stringify({ board: true, op: "state", items: [{ id: "s1", title: "from snapshot", owner: "X", status: "claimed", postedAt: 5 }] }), ts: 10 });
+		frame({
+			channel: "board",
+			from: "leader",
+			body: JSON.stringify({
+				board: true,
+				op: "state",
+				items: [{ id: "s1", title: "from snapshot", owner: "X", status: "claimed", postedAt: 5 }],
+			}),
+			ts: 10,
+		});
 		expect(renderBoard()).toContain("CLAIMED");
-		frame({ channel: "board", from: "leader", body: JSON.stringify({ board: true, op: "state", items: [{ id: "s2", title: "older", status: "open", postedAt: 1 }] }), ts: 9 }); // stale replay
+		frame({
+			channel: "board",
+			from: "leader",
+			body: JSON.stringify({
+				board: true,
+				op: "state",
+				items: [{ id: "s2", title: "older", status: "open", postedAt: 1 }],
+			}),
+			ts: 9,
+		}); // stale replay
 		expect(renderBoard()).toContain("s1");
-		frame({ channel: "board", from: "leader", body: JSON.stringify({ board: true, op: "state", items: [{ id: "s2", title: "newer", status: "open", postedAt: 20 }] }), ts: 11 });
+		frame({
+			channel: "board",
+			from: "leader",
+			body: JSON.stringify({
+				board: true,
+				op: "state",
+				items: [{ id: "s2", title: "newer", status: "open", postedAt: 20 }],
+			}),
+			ts: 11,
+		});
 		const board = renderBoard();
 		expect(board).toContain("s2");
 		expect(board).not.toContain("s1");
 	});
 
 	it("boardStateBody round-trips into a state fold", () => {
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-9", body: JSON.stringify({ board: true, op: "post", id: "r1", title: "round trip" }), ts: 1 });
-		frame({ channel: "board", from: "Main", fromSessionId: "sess-9", body: JSON.stringify({ board: true, op: "claim", id: "r1", owner: "Main" }), ts: 2 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-9",
+			body: JSON.stringify({ board: true, op: "post", id: "r1", title: "round trip" }),
+			ts: 1,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "sess-9",
+			body: JSON.stringify({ board: true, op: "claim", id: "r1", owner: "Main" }),
+			ts: 2,
+		});
 		const body = boardStateBody();
 		resetForumForTests();
 		frame({ channel: "board", from: "leader", body, ts: 3 });
@@ -114,20 +196,62 @@ describe("board claim leases (release + TTL)", () => {
 
 	it("release explicitly reverts a claim; done/open are unaffected", () => {
 		setBoardClockForTests(() => 1_000_005);
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "post", id: "x1", title: "t" }), ts: 1_000_000 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "claim", id: "x1", owner: "Main" }), ts: 1_000_001 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "release", id: "x1", owner: "Main" }), ts: 1_000_002 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "post", id: "x1", title: "t" }),
+			ts: 1_000_000,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "claim", id: "x1", owner: "Main" }),
+			ts: 1_000_001,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "release", id: "x1", owner: "Main" }),
+			ts: 1_000_002,
+		});
 		expect(renderBoard()).toContain("OPEN");
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "done", id: "x1", owner: "Main" }), ts: 1_000_003 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "release", id: "x1", owner: "Main" }), ts: 1_000_004 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "done", id: "x1", owner: "Main" }),
+			ts: 1_000_003,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "release", id: "x1", owner: "Main" }),
+			ts: 1_000_004,
+		});
 		expect(renderBoard()).toContain("DONE");
 		expect(renderBoard()).not.toContain("OPEN");
 	});
 
 	it("claims expire after the TTL even with a live owner", () => {
 		setBoardClockForTests(() => 1_000_000);
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "post", id: "e1", title: "t" }), ts: 1_000_000 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "claim", id: "e1", owner: "Main" }), ts: 1_000_001 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "post", id: "e1", title: "t" }),
+			ts: 1_000_000,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "claim", id: "e1", owner: "Main" }),
+			ts: 1_000_001,
+		});
 		ingestHubRoster([{ sessionId: "s1" }]); // owner live — liveness reap must NOT fire
 		setBoardClockForTests(() => 1_000_001 + 30 * 60_000); // exactly at the claim's TTL boundary: not yet expired
 		expect(renderBoard()).toContain("CLAIMED");
@@ -137,8 +261,20 @@ describe("board claim leases (release + TTL)", () => {
 
 	it("leader state snapshots never renew a lease (claimTs round-trips)", () => {
 		setBoardClockForTests(() => 1_000_000);
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "post", id: "q1", title: "t" }), ts: 1_000_000 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "claim", id: "q1", owner: "Main" }), ts: 1_000_001 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "post", id: "q1", title: "t" }),
+			ts: 1_000_000,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "claim", id: "q1", owner: "Main" }),
+			ts: 1_000_001,
+		});
 		ingestHubRoster([{ sessionId: "s1" }]);
 		// leader snapshot every 60s, far past the claim: claimTs must ride along
 		for (let m = 1; m <= 45; m++) {
@@ -154,10 +290,28 @@ describe("board claim leases (release + TTL)", () => {
 
 	it("re-claiming renews the lease", () => {
 		setBoardClockForTests(() => 1_000_000);
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "post", id: "n1", title: "t" }), ts: 1_000_000 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "claim", id: "n1", owner: "Main" }), ts: 1_000_001 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "post", id: "n1", title: "t" }),
+			ts: 1_000_000,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "claim", id: "n1", owner: "Main" }),
+			ts: 1_000_001,
+		});
 		setBoardClockForTests(() => 1_000_000 + 20 * 60_000); // 20 min in: renew
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "claim", id: "n1", owner: "Main" }), ts: 1_000_000 + 20 * 60_000 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "claim", id: "n1", owner: "Main" }),
+			ts: 1_000_000 + 20 * 60_000,
+		});
 		setBoardClockForTests(() => 1_000_000 + 20 * 60_000 + 30 * 60_000); // TTL after renewal, not after first claim
 		expect(renderBoard()).toContain("CLAIMED");
 		setBoardClockForTests(() => 1_000_000 + 20 * 60_000 + 30 * 60_000 + 1);
@@ -166,8 +320,20 @@ describe("board claim leases (release + TTL)", () => {
 
 	it("done items never TTL-expire", () => {
 		setBoardClockForTests(() => 1_000_000);
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "post", id: "d1", title: "t" }), ts: 1_000_000 });
-		frame({ channel: "board", from: "Main", fromSessionId: "s1", body: JSON.stringify({ board: true, op: "done", id: "d1", owner: "Main" }), ts: 1_000_001 });
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "post", id: "d1", title: "t" }),
+			ts: 1_000_000,
+		});
+		frame({
+			channel: "board",
+			from: "Main",
+			fromSessionId: "s1",
+			body: JSON.stringify({ board: true, op: "done", id: "d1", owner: "Main" }),
+			ts: 1_000_001,
+		});
 		setBoardClockForTests(() => 1_000_000 + 10 * 24 * 60 * 60_000); // 10 days later
 		const board = renderBoard();
 		expect(board).toContain("DONE");
@@ -200,7 +366,12 @@ describe("agent://leader alias (send path)", () => {
 	});
 
 	it("refuses to self-deliver when this session IS the leader", async () => {
-		const node = new ElectionNode("sess-self", { leaseTtlMs: 60_000, refreshMs: 20_000, heartbeatMs: 30_000, claimDelayMs: 10 });
+		const node = new ElectionNode("sess-self", {
+			leaseTtlMs: 60_000,
+			refreshMs: 20_000,
+			heartbeatMs: 30_000,
+			claimDelayMs: 10,
+		});
 		node.attach({
 			roster: async () => [],
 			publish: async () => null,

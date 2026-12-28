@@ -54,8 +54,16 @@ describe("hub forum channels (unix broker)", () => {
 
 	it("forumPublish on one client fires every other client's onForum (cross-project broadcast)", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
-		const b = await HubClient.connect({ socketPath, identity: identity("b", hubProjectNamespace("/q")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const b = await HubClient.connect({
+			socketPath,
+			identity: identity("b", hubProjectNamespace("/q")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		expect(b).not.toBeNull();
 
@@ -63,7 +71,11 @@ describe("hub forum channels (unix broker)", () => {
 		const gotC: ForumFrame[] = [];
 		// Distinct projects on purpose: forums are area-wide, never scoped by
 		// hubTargetMatches/project namespaces.
-		const c = await HubClient.connect({ socketPath, identity: identity("c", hubProjectNamespace("/r")), spawn: () => {} });
+		const c = await HubClient.connect({
+			socketPath,
+			identity: identity("c", hubProjectNamespace("/r")),
+			spawn: () => {},
+		});
 		expect(c).not.toBeNull();
 		b!.onForum(frame => gotB.push(frame));
 		c!.onForum(frame => gotC.push(frame));
@@ -82,8 +94,16 @@ describe("hub forum channels (unix broker)", () => {
 
 	it("unsubscribing stops forum delivery for that handler only", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
-		const b = await HubClient.connect({ socketPath, identity: identity("b", hubProjectNamespace("/p")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const b = await HubClient.connect({
+			socketPath,
+			identity: identity("b", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		expect(b).not.toBeNull();
 
@@ -109,7 +129,11 @@ describe("hub forum channels (unix broker)", () => {
 
 	it("invalid channel names throw at publish time", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		for (const channel of ["", "Bad_Name", "has space", "ünicode", "x".repeat(65), "triage/gate", "TRIAGE"]) {
 			await expect(a!.forumPublish(channel, "nope")).rejects.toThrow();
@@ -132,7 +156,7 @@ class FakeMqttClient implements MqttLikeClient {
 
 	constructor(readonly connectArgs: MqttConnectArgs) {}
 
-	async endAsync(force?: boolean): Promise<void> {
+	async endAsync(): Promise<void> {
 		this.ended = true;
 	}
 
@@ -160,7 +184,10 @@ class FakeMqttClient implements MqttLikeClient {
 	on(event: "message", cb: (topic: string, payload: Buffer) => void): void;
 	on(event: "close", cb: () => void): void;
 	on(event: "error", cb: (err: Error) => void): void;
-	on(event: string, cb: never | ((topic: string, payload: Buffer) => void) | (() => void) | ((err: Error) => void)): void {
+	on(
+		event: string,
+		cb: never | ((topic: string, payload: Buffer) => void) | (() => void) | ((err: Error) => void),
+	): void {
 		if (event === "message") this.#messageHandlers.push(cb as (topic: string, payload: Buffer) => void);
 		else if (event === "close") this.#closeHandlers.push(cb as () => void);
 		else if (event === "error") this.#errorHandlers.push(cb as (err: Error) => void);
@@ -169,7 +196,7 @@ class FakeMqttClient implements MqttLikeClient {
 	/** Test-side injection: deliver a publish from the broker. */
 	deliver(topic: string, payload: string | Buffer): void {
 		const buffer = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-		for (const handler of [...this.#messageHandlers]) handler(topic, buffer);
+		for (const handler of this.#messageHandlers) handler(topic, buffer);
 	}
 }
 
@@ -257,12 +284,15 @@ describe("hub forum channels (mqtt transport)", () => {
 		const unsubscribe = b!.onForum(frame => got.push(frame));
 
 		await a!.forumPublish("triage", "one");
-		fakeB.deliver(hubFramesTopic("team"), fakeA.published.find(entry => entry.topic === hubFramesTopic("team"))!.payload);
+		fakeB.deliver(
+			hubFramesTopic("team"),
+			fakeA.published.find(entry => entry.topic === hubFramesTopic("team"))!.payload,
+		);
 		await waitUntil(() => got.length === 1);
 		unsubscribe();
 
 		await a!.forumPublish("triage", "two");
-		const second = [...fakeA.published.filter(entry => entry.topic === hubFramesTopic("team"))].pop()!;
+		const second = fakeA.published.filter(entry => entry.topic === hubFramesTopic("team")).pop()!;
 		fakeB.deliver(hubFramesTopic("team"), second.payload);
 		// deliver() runs every message handler synchronously — by the time it
 		// returns, dispatch has already happened (or never will), so absence
@@ -301,12 +331,20 @@ describe("hub core additions (unix broker)", () => {
 
 	it("forum backlog: a client that joins after a post receives the backlog on hello", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		await a!.forumPublish("backlog-chan", "early post");
 
 		// C joins AFTER the post; its onForum must see the replayed frame.
-		const c = await HubClient.connect({ socketPath, identity: identity("c", hubProjectNamespace("/q")), spawn: () => {} });
+		const c = await HubClient.connect({
+			socketPath,
+			identity: identity("c", hubProjectNamespace("/q")),
+			spawn: () => {},
+		});
 		expect(c).not.toBeNull();
 		const gotC: ForumFrame[] = [];
 		c!.onForum(frame => gotC.push(frame));
@@ -326,9 +364,22 @@ describe("hub core additions (unix broker)", () => {
 
 	it("channel subscription: subscribed clients see only their channels + board; unsubscribed see all", async () => {
 		const socketPath = await startBroker();
-		const poster = await HubClient.connect({ socketPath, identity: identity("poster", hubProjectNamespace("/p")), spawn: () => {} });
-		const picky = await HubClient.connect({ socketPath, identity: identity("picky", hubProjectNamespace("/q")), spawn: () => {}, channels: ["triage"] });
-		const lurker = await HubClient.connect({ socketPath, identity: identity("lurker", hubProjectNamespace("/r")), spawn: () => {} });
+		const poster = await HubClient.connect({
+			socketPath,
+			identity: identity("poster", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const picky = await HubClient.connect({
+			socketPath,
+			identity: identity("picky", hubProjectNamespace("/q")),
+			spawn: () => {},
+			channels: ["triage"],
+		});
+		const lurker = await HubClient.connect({
+			socketPath,
+			identity: identity("lurker", hubProjectNamespace("/r")),
+			spawn: () => {},
+		});
 		expect(poster).not.toBeNull();
 		expect(picky).not.toBeNull();
 		expect(lurker).not.toBeNull();
@@ -339,7 +390,10 @@ describe("hub core additions (unix broker)", () => {
 
 		await poster!.forumPublish("triage", "wanted");
 		await poster!.forumPublish("design", "filtered out");
-		await poster!.forumPublish("board", JSON.stringify({ board: true, op: "post", id: "cg1", title: "always flows" }));
+		await poster!.forumPublish(
+			"board",
+			JSON.stringify({ board: true, op: "post", id: "cg1", title: "always flows" }),
+		);
 		await Bun.sleep(150);
 
 		// Subscribed: own channel + board, never "design".
@@ -359,7 +413,11 @@ describe("hub core additions (unix broker)", () => {
 		const listening = Promise.withResolvers<void>();
 		void startHubBroker({ socketPath: socketOne, idleGraceMs: 250, onListening: listening.resolve });
 		await listening.promise;
-		const a = await HubClient.connect({ socketPath: socketOne, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath: socketOne,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		await a!.forumPublish("durable-chan", "survives restart");
 		a!.close();
@@ -374,7 +432,11 @@ describe("hub core additions (unix broker)", () => {
 		const listening2 = Promise.withResolvers<void>();
 		void startHubBroker({ socketPath: socketTwo, idleGraceMs: 250, onListening: listening2.resolve });
 		await listening2.promise;
-		const late = await HubClient.connect({ socketPath: socketTwo, identity: identity("z", hubProjectNamespace("/q")), spawn: () => {} });
+		const late = await HubClient.connect({
+			socketPath: socketTwo,
+			identity: identity("z", hubProjectNamespace("/q")),
+			spawn: () => {},
+		});
 		expect(late).not.toBeNull();
 		const got: ForumFrame[] = [];
 		late!.onForum(frame => got.push(frame));
@@ -385,7 +447,11 @@ describe("hub core additions (unix broker)", () => {
 
 	it("capability gate: an old-style hello without capabilities never receives forum frames", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 
 		// Raw socket speaking the pre-capability protocol: hello carries no
@@ -402,12 +468,18 @@ describe("hub core additions (unix broker)", () => {
 				legacyBuf = legacyBuf.slice(index + 1);
 			}
 		});
-		legacy.write(`${JSON.stringify({ type: "hello", v: 1, agents: [{ agentId: "legacy", project: "proj-l", status: "running", pid: 1 }] })}\n`);
+		legacy.write(
+			`${JSON.stringify({ type: "hello", v: 1, agents: [{ agentId: "legacy", project: "proj-l", status: "running", pid: 1 }] })}\n`,
+		);
 		await waitUntil(() => legacyGot.some(line => line.includes("welcome")));
 
 		// A capable peer proves the fan-out actually ran before we assert
 		// absence on the legacy connection (no timed wait for the negative).
-		const b = await HubClient.connect({ socketPath, identity: identity("b", hubProjectNamespace("/q")), spawn: () => {} });
+		const b = await HubClient.connect({
+			socketPath,
+			identity: identity("b", hubProjectNamespace("/q")),
+			spawn: () => {},
+		});
 		expect(b).not.toBeNull();
 		const gotB: ForumFrame[] = [];
 		b!.onForum(frame => gotB.push(frame));
@@ -422,8 +494,16 @@ describe("hub core additions (unix broker)", () => {
 
 	it("inReplyTo roundtrips through publish, fan-out, and backlog", async () => {
 		const socketPath = await startBroker();
-		const a = await HubClient.connect({ socketPath, identity: identity("a", hubProjectNamespace("/p")), spawn: () => {} });
-		const b = await HubClient.connect({ socketPath, identity: identity("b", hubProjectNamespace("/q")), spawn: () => {} });
+		const a = await HubClient.connect({
+			socketPath,
+			identity: identity("a", hubProjectNamespace("/p")),
+			spawn: () => {},
+		});
+		const b = await HubClient.connect({
+			socketPath,
+			identity: identity("b", hubProjectNamespace("/q")),
+			spawn: () => {},
+		});
 		expect(a).not.toBeNull();
 		expect(b).not.toBeNull();
 		const got: ForumFrame[] = [];
@@ -438,7 +518,11 @@ describe("hub core additions (unix broker)", () => {
 		expect(got[1]!.inReplyTo).toBe(rootId);
 
 		// Backlog replay preserves the thread field.
-		const c = await HubClient.connect({ socketPath, identity: identity("c", hubProjectNamespace("/r")), spawn: () => {} });
+		const c = await HubClient.connect({
+			socketPath,
+			identity: identity("c", hubProjectNamespace("/r")),
+			spawn: () => {},
+		});
 		expect(c).not.toBeNull();
 		const gotC: ForumFrame[] = [];
 		c!.onForum(frame => gotC.push(frame));
@@ -473,7 +557,11 @@ describe("hub core additions (mqtt transport)", () => {
 	});
 
 	it("forumPublish also publishes a retained frame to the per-channel forum topic", async () => {
-		const a = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity("a", "proj-a", 101) });
+		const a = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity("a", "proj-a", 101),
+		});
 		expect(a).not.toBeNull();
 		await a!.forumPublish("retained-chan", "context");
 		const retained = fakes[0]!.published.find(entry => entry.topic === "hub/team/forums/retained-chan");
@@ -488,8 +576,16 @@ describe("hub core additions (mqtt transport)", () => {
 	}, 10_000);
 
 	it("late joiner receives the retained frame through the normal forum ingest path; sender echo suppressed", async () => {
-		const a = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity("a", "proj-a", 101) });
-		const b = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity("b", "proj-b", 202) });
+		const a = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity("a", "proj-a", 101),
+		});
+		const b = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity("b", "proj-b", 202),
+		});
 		expect(a).not.toBeNull();
 		expect(b).not.toBeNull();
 		const fakeA = fakes[0]!;
@@ -518,11 +614,20 @@ describe("hub core additions (mqtt transport)", () => {
 	}, 10_000);
 
 	it("mqtt sendElection stamps sentTs on election frames", async () => {
-		const a = await MqttHubClient.connect({ url: "mqtt://u:p@broker.local:1883", area: "team", identity: identity("a", "proj-a", 101) });
+		const a = await MqttHubClient.connect({
+			url: "mqtt://u:p@broker.local:1883",
+			area: "team",
+			identity: identity("a", "proj-a", 101),
+		});
 		expect(a).not.toBeNull();
-		a!.sendElection({ type: "leaderClaim", leaderSessionId: "sess-1", leaseUntil: Date.now() + 5000, claimedAt: Date.now() });
-		const claim = fakes[0]!
-			.published.filter(entry => entry.topic === hubFramesTopic("team"))
+		a!.sendElection({
+			type: "leaderClaim",
+			leaderSessionId: "sess-1",
+			leaseUntil: Date.now() + 5000,
+			claimedAt: Date.now(),
+		});
+		const claim = fakes[0]!.published
+			.filter(entry => entry.topic === hubFramesTopic("team"))
 			.map(entry => JSON.parse(entry.payload) as { type?: string; sentTs?: number })
 			.find(frame => frame.type === "leaderClaim");
 		expect(claim).toBeDefined();

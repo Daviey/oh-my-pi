@@ -365,11 +365,13 @@ describe("Responses reasoning provenance is recorded at parse time", () => {
 describe("chat-completions and Devin parsers confirm their reasoning as the trace", () => {
 	it("carries a Moonshot reasoning_content turn to OpenRouter", async () => {
 		const fetch = mockFetch(() =>
-			sseResponse([
-				deltaChunk({ role: "assistant", reasoning_content: TRACE }),
-				deltaChunk({ content: "Patched." }),
-				deltaChunk({}, "stop"),
-			]),
+			sseResponse(
+				[
+					deltaChunk({ role: "assistant", reasoning_content: TRACE }),
+					deltaChunk({ content: "Patched." }),
+					deltaChunk({}, "stop"),
+				].map(event => ({ ...event, model: "kimi-k3" })),
+			),
 		);
 		const prior = await stream(moonshotK3(), { messages: [] }, { apiKey: "test-key", fetch }).result();
 

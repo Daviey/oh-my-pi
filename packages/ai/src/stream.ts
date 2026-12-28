@@ -21,7 +21,7 @@ import {
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
-import { inferCopilotApi } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { discoverGitHubCopilotModelsForAuto } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import {
 	classifyCopilotIntent,
@@ -543,55 +543,85 @@ function withResolvedModelHeaders<TApi extends Api>(
 function isCopilotAutoModel(model: Model<Api>): boolean {
 	return model.provider === "github-copilot" && model.id === "auto";
 }
+const COPILOT_AUTO_TIMEOUT_MS = 10_000;
 
-/**
- * Resolve a Copilot "Auto" turn: mint (or reuse) the auto-selection session,
- * optionally classify the prompt for task-optimized routing, then stream from
- * the chosen concrete pool model on its native endpoint — carrying the session
- * JWT that unlocks gated models for Free/Student tiers. Mirrors VS Code Copilot
- * Chat's /models/session + /models/session/intent flow.
- *
- * Deferred via an `AssistantMessageEventStream` because the session mint and
- * intent call are async; the concrete turn is streamed once resolution settles.
- * Resolution failure (no session) fails the stream rather than silently
- * falling back to a model the token can't reach.
- */
-function streamCopilotAuto(
+/** Bind a single Auto-network hop to both caller cancellation and a fresh deadline. */
+async function withCopilotAutoDeadline<T>(
+	signal: AbortSignal | undefined,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const controller = new AbortController();
+	const forwardAbort = (): void => controller.abort(signal?.reason);
+	if (signal?.aborted) forwardAbort();
+	signal?.addEventListener("abort", forwardAbort, { once: true });
+	const timer = setTimeout(
+		() => controller.abort(new DOMException("Copilot Auto discovery timed out", "TimeoutError")),
+		COPILOT_AUTO_TIMEOUT_MS,
+	);
+	try {
+		return await run(controller.signal);
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", forwardAbort);
+	}
+}
+
+/** Resolve the live session choice into a real discovered model, preserving ordinary request behavior. */
+async function streamCopilotAuto(
 	model: Model<Api>,
 	context: Context,
-	options: StreamOptions | undefined,
+	rawOptions: SimpleStreamOptions,
+): Promise<AssistantMessageEventStream> {
+	const options = withTransportFetch(model, rawOptions);
+	const rawApiKey = typeof options.apiKey === "string" ? options.apiKey : getEnvApiKey(model.provider);
+	if (!rawApiKey) throw new AIError.MissingApiKeyError(model.provider);
+	const accessToken = parseGitHubCopilotApiKey(rawApiKey).accessToken ?? rawApiKey;
+	const baseUrl = model.baseUrl ?? "https://api.githubcopilot.com";
+	const fetchImpl = (options.fetch ?? globalThis.fetch) as typeof fetch;
+	const session = await ensureCopilotAutoSession(accessToken, baseUrl, fetchImpl, options.signal);
+	if (!session)
+		throw new ProviderHttpError("Copilot auto-selection session unavailable (is the Copilot token valid?)", 503);
+	options.signal?.throwIfAborted();
+	const prompt = lastUserPrompt(context.messages as ReadonlyArray<{ role?: string; content?: unknown }>);
+	const intent = await classifyCopilotIntent(accessToken, session, prompt, baseUrl, fetchImpl, options.signal);
+	const chosenModel = intent?.chosenModel ?? session.selectedModel;
+	const discovered = await withCopilotAutoDeadline(options.signal, signal =>
+		discoverGitHubCopilotModelsForAuto({ apiKey: rawApiKey, baseUrl, fetch: options.fetch }, signal),
+	);
+	options.signal?.throwIfAborted();
+	if (session.expiresAt <= Date.now()) {
+		const fresh = await ensureCopilotAutoSession(accessToken, baseUrl, fetchImpl, options.signal);
+		if (!fresh || fresh.expiresAt <= Date.now())
+			throw new ProviderHttpError("Copilot auto-selection session expired", 401);
+		return streamCopilotAuto(model, context, options);
+	}
+	const found = discovered.find(candidate => candidate.id === chosenModel);
+	if (!found) throw new Error(`Copilot Auto selected undiscovered model ${chosenModel}`);
+	const concrete: Model<Api> = {
+		...found,
+		cost: { ...found.cost },
+		headers: { ...model.headers, ...found.headers, "Copilot-Session-Token": session.sessionToken },
+	};
+	const discount = session.discountedCosts[found.id];
+	if (discount !== undefined) {
+		for (const dimension of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+			concrete.cost[dimension] *= discount;
+		}
+	}
+	const providerModel = getProviderDefinition(concrete.provider)?.prepareModel?.(concrete) ?? concrete;
+	return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, options, rawApiKey));
+}
+
+/** Adapt asynchronous Auto selection to the deferred event-stream contract. */
+function streamCopilotAutoResolve(
+	model: Model<Api>,
+	context: Context,
+	options: OptionsForApi<Api> | undefined,
 ): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		try {
-			const rawApiKey = options?.apiKey || getEnvApiKey(model.provider);
-			if (!rawApiKey) throw new AIError.MissingApiKeyError(model.provider);
-			const accessToken = parseGitHubCopilotApiKey(rawApiKey).accessToken ?? rawApiKey;
-			const baseUrl = model.baseUrl ?? "https://api.githubcopilot.com";
-			const fetchImpl = (options?.fetch ?? globalThis.fetch) as typeof fetch;
-			const session = await ensureCopilotAutoSession(accessToken, baseUrl, fetchImpl);
-			if (!session) {
-				throw new ProviderHttpError(
-					"Copilot auto-selection session unavailable (is the Copilot token valid?)",
-					503,
-				);
-			}
-			const prompt = lastUserPrompt(context.messages as ReadonlyArray<{ role?: string; content?: unknown }>);
-			const intent = await classifyCopilotIntent(accessToken, session, prompt, baseUrl, fetchImpl);
-			const chosenModel = intent?.chosenModel ?? session.selectedModel;
-			// Swap in the concrete pool model, inheriting its endpoint family.
-			// The session JWT rides on the model headers; the Copilot header
-			// builder merges model.headers into every request, so both the
-			// /responses (gpt-5.x) and /v1/messages (Claude) paths carry it.
-			const concrete = {
-				...model,
-				id: chosenModel,
-				requestModelId: chosenModel,
-				name: chosenModel,
-				api: inferCopilotApi(chosenModel),
-				headers: { ...model.headers, "Copilot-Session-Token": session.sessionToken },
-			} as Model<Api>;
-			const inner = stream(concrete, context, options as OptionsForApi<Api>);
+			const inner = await streamCopilotAuto(model, context, (options ?? {}) as SimpleStreamOptions);
 			for await (const event of inner) {
 				outer.push(event);
 				if (outer.done) return;
@@ -603,18 +633,15 @@ function streamCopilotAuto(
 	})();
 	return outer;
 }
-
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	if (isCopilotAutoModel(model)) {
-		return streamCopilotAuto(model, context, (options || {}) as StreamOptions);
-	}
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	return withThinkingLoopGuard(model, context, options, (ctx, opts) =>
+		isCopilotAutoModel(model) ? streamCopilotAutoResolve(model, ctx, opts) : streamUnguarded(model, ctx, opts),
+	);
 }
-
 /** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
@@ -631,7 +658,6 @@ function streamUnguarded<TApi extends Api>(
 	if (model.api === "cursor-agent") return streamWire(model, context, options);
 	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options));
 }
-
 /** {@link streamUnguarded} once the request is in its wire form: markup defused, headers resolved. */
 function streamWire<TApi extends Api>(
 	model: Model<TApi>,
@@ -1064,11 +1090,16 @@ function streamSimpleRequest<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
+					...(isCopilotAutoModel(model) && resolvedApiKeyBearer(resolved) === undefined
+						? { apiKey: getEnvApiKey(model.provider) }
+						: {}),
 					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
-				const inner = streamSimpleRequest(model, context, attemptOptions);
+				const inner = isCopilotAutoModel(model)
+					? await streamCopilotAuto(model, context, attemptOptions)
+					: streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1130,9 +1161,9 @@ function streamSimpleRequest<TApi extends Api>(
 			emitBufferedEvents(outer, failure.bufferedEvents);
 			if (failure.terminalEvent) {
 				outer.push(failure.terminalEvent);
-			} else {
-				outer.fail(failure.error);
+				return;
 			}
+			outer.fail(failure.error);
 		};
 
 		void (async () => {
@@ -1301,11 +1332,11 @@ function streamSimpleRoute<TApi extends Api>(
 
 	// The resolver form is handled by the wrapper above; only a static string
 	// key reaches this point.
-	const apiKey =
-		(typeof requestOptions?.apiKey === "string" ? requestOptions.apiKey : undefined) || getEnvApiKey(model.provider);
-	if (!apiKey) {
-		throw new AIError.MissingApiKeyError(model.provider);
+	if (isCopilotAutoModel(model)) {
+		return streamCopilotAutoResolve(model, context, requestOptions as OptionsForApi<TApi>);
 	}
+	const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
+	if (!apiKey) throw new AIError.MissingApiKeyError(model.provider);
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {

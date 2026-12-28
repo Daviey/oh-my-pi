@@ -11,8 +11,13 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
-afterEach(() => {
+const tempDirs: TempDir[] = [];
+const authStorages: AuthStorage[] = [];
+
+afterEach(async () => {
 	vi.restoreAllMocks();
+	for (const storage of authStorages.splice(0)) await storage.close();
+	for (const dir of tempDirs.splice(0)) dir.removeSync();
 });
 
 it("overlaps registry refresh with session-file opening and session setup", async () => {

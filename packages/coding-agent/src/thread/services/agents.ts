@@ -349,7 +349,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg) => bus.send(msg),
+		send: (bus, msg, opts) => bus.send(msg, opts),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
@@ -386,6 +386,15 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		},
 		hasReceiver: (bus, agentId) => bus.hasReceiver(agentId),
 		handToReceiver: (bus, agentId, message) => bus.handToReceiver(agentId, message),
+		onSendSubscribe: (bus, listener) => {
+			const detach = bridge.track(bus.onSend(listener));
+			return rpcSync(() => detach());
+		},
+		onDeliverSubscribe: (bus, listener) => {
+			const detach = bridge.track(bus.onDeliver(listener));
+			return rpcSync(() => detach());
+		},
+		redeliver: (bus, agentId, message) => bus.redeliver(agentId, message),
 	};
 }
 

@@ -5,7 +5,8 @@
  * without maintaining persistent connections.
  */
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { isRecord, logger, readSseEvents, redactSecrets } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, readSseEvents } from "@oh-my-pi/pi-utils";
+import { redactMcpErrorText, throwIfAbortError } from "../utils/error-redaction";
 import { redactUrlForLog } from "../utils/redact-url";
 import type { JsonRpcResponse } from "./types";
 
@@ -157,16 +158,30 @@ export async function callMCP(
 	};
 	const signal = options?.signal ?? AbortSignal.timeout(MCP_DEFAULT_TIMEOUT_MS);
 
-	const response = await (options?.fetch ?? fetch)(url, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Accept: "application/json, text/event-stream",
-			...options?.headers,
-		},
-		body: JSON.stringify(body),
-		signal,
-	});
+	const redactError = (error: unknown): Error => {
+		if (error instanceof Error) {
+			throwIfAbortError(error);
+			error.message = redactMcpErrorText(error.message);
+			return error;
+		}
+		return new Error(redactMcpErrorText(String(error)));
+	};
+	const fetchImpl = options?.fetch ?? fetch;
+	let response: Response;
+	try {
+		response = await fetchImpl(url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				...options?.headers,
+			},
+			body: JSON.stringify(body),
+			signal,
+		});
+	} catch (error) {
+		throw redactError(error);
+	}
 
 	if (!response.ok) {
 		if (options?.onHttpError) {
@@ -174,7 +189,7 @@ export async function callMCP(
 		}
 		// statusText can echo reason phrases with embedded credentials; the thrown
 		// error reaches UI status lines, so pass it through the text-level barrier.
-		const errorMsg = redactSecrets(`MCP request failed: ${response.status} ${response.statusText}`);
+		const errorMsg = redactMcpErrorText(`MCP request failed: ${response.status} ${response.statusText}`);
 		logger.error(errorMsg, { url: redactUrlForLog(url), method, params });
 		throw new Error(errorMsg);
 	}
@@ -207,12 +222,13 @@ export async function callMCP(
 	try {
 		return await readMcpJsonRpcResponse(tappedResponse, body.id, signal);
 	} catch (error) {
+		throwIfAbortError(error);
 		const text = await tappedText().catch(() => "");
 		logger.error("Failed to parse MCP response", {
 			url: redactUrlForLog(url),
 			method,
-			error: error instanceof Error ? error.message : String(error),
-			responseText: redactSecrets(text.slice(0, 500)),
+			error: redactMcpErrorText(error instanceof Error ? error.message : String(error)),
+			responseText: redactMcpErrorText(text.slice(0, 500)),
 		});
 		throw options?.onParseError?.(error) ?? error;
 	}

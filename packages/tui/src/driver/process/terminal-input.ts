@@ -18,13 +18,7 @@ import {
 	startConsoleInputReader,
 } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import {
-	STDIN_ADOPTED_POLL_MS,
-	STDIN_STALL_POLL_MS,
-	StdinStallWatchdog,
-	ttyInputQueueBytes,
-	ttyInputQueueRead,
-} from "./stdin-stall-watchdog";
+import { type StdinQueue, StdinStallRecovery, TtyInputQueue } from "./stdin-stall-watchdog";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
@@ -65,6 +59,7 @@ import {
 
 /** The stdin surface the input half needs (process.stdin satisfies it). */
 export interface TtyInput {
+	readonly fd?: number;
 	readonly isTTY?: boolean;
 	readonly isRaw?: boolean;
 	setRawMode?(mode: boolean): unknown;
@@ -98,7 +93,8 @@ export interface ProcessInputOptions {
 	readonly env?: Env;
 	readonly platform?: NodeJS.Platform;
 	readonly clock?: Clock;
-	/** A Windows pseudoconsole sits between us and the terminal (default: Windows or WSL). */
+	/** Test seam for deterministic kernel-queue probes and direct reads. */
+	readonly stdinStallQueue?: (fd: number) => StdinQueue;
 	readonly conpty?: boolean;
 	/** We own a native Windows console (default: Windows and not served by sshd). */
 	readonly nativeWindowsConsole?: boolean;
@@ -337,10 +333,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#savedConsoleMode: number | null = null;
 	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
 	#stopConsoleReader: (() => void) | null = null;
-	/** Kernel-queue liveness watchdog for the stdin stream pump (see StdinStallWatchdog). */
-	#stdinStall = new StdinStallWatchdog();
-	#stdinStallTimer: ReturnType<typeof setInterval> | undefined;
-	#lastStdinDataMs = 0;
+	/** One generation-owned recovery poll; no timers survive quiesce/stop. */
+	readonly #stdinStall: StdinStallRecovery;
 	/** The size the native console reader last reported; libuv never sees those resizes, so stdout keeps its startup size. */
 	#consoleSize: { columns: number; rows: number } | null = null;
 	#progress = false;
@@ -410,6 +404,16 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#platform = options.platform ?? process.platform;
 		this.#clock = options.clock ?? systemClock;
 		this.#probeTimeoutMs = options.probeTimeoutMs ?? 250;
+		const fd = typeof this.#stdin.fd === "number" ? this.#stdin.fd : -1;
+		this.#stdinStall = new StdinStallRecovery({
+			queue: options.stdinStallQueue?.(fd) ?? new TtyInputQueue({ fd, platform: this.#platform }),
+			clock: this.#clock,
+			stdin: this.#stdin,
+			onData: this.#onData,
+			isStarted: () => this.#started,
+			onDisconnect: reason => this.#disconnected(reason),
+			log: logger,
+		});
 		this.#replyTimeoutMs = options.replyTimeoutMs ?? 5000;
 		this.#hello = options.hello;
 		const env = this.#env;
@@ -515,7 +519,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#stdin.on("close", this.#onClose);
 		this.#stdin.on("error", this.#onError);
 		if (!this.#stopConsoleReader) this.#stdin.resume();
-		if (!this.#stopConsoleReader) this.#armStdinStallWatchdog();
+		if (!this.#stopConsoleReader) this.#stdinStall.arm();
 		this.#stdout.on("resize", this.#onOsResize);
 		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
 		this.#events.on("exit", this.#onExit);
@@ -602,7 +606,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#quiesce(): void {
 		this.#started = false;
-		this.#disarmStdinStallWatchdog();
+		this.#stdinStall.disarm();
 		this.#stopMacAppearanceFallback();
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
@@ -656,7 +660,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stopConsoleReader?.();
 			this.#stopConsoleReader = null;
 			this.#consoleSize = null;
-			this.#disarmStdinStallWatchdog();
+			this.#stdinStall.disarm();
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -893,92 +897,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-		this.#lastStdinDataMs = Date.now();
 		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
 		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
-
-	/**
-	 * Watch the kernel tty input queue while the TUI owns stdin and re-arm a
-	 * dead stream pump (see StdinStallWatchdog). Disarms itself permanently on
-	 * the first failed probe: non-tty stdin (headless, pipes) has no queue.
-	 */
-	#armStdinStallWatchdog(): void {
-		this.#disarmStdinStallWatchdog();
-		this.#lastStdinDataMs = Date.now();
-		const timer = setInterval(() => {
-			if (!this.#started) return;
-			const queued = ttyInputQueueBytes();
-			if (queued < 0) {
-				this.#disarmStdinStallWatchdog();
-				return;
-			}
-			// (Adopted mode never runs here: adoption clears this timer
-			// and arms #armAdoptedStdinPump instead.)
-			const action = this.#stdinStall.sample(queued, this.#lastStdinDataMs, Date.now());
-			if (action === "none") return;
-			logger.warn("stdin stall watchdog: reader stopped consuming; re-arming", { action, queued });
-			try {
-				this.#stdin.pause();
-				// Drain FIRST, before any listener re-add: re-adding a
-				// "data" listener implicitly resumes the stream, and that
-				// resume's speculative catch-up read races this drain for
-				// the queue (observed: 24 of 26 fires delivered 0 bytes).
-				const delivered = ttyInputQueueRead(this.#onData);
-				if (action === "adopt") {
-					// The episode proved the stream unusable (production
-					// flap: every revival died on the next batch; bun's
-					// resume() never re-registers the fd with epoll).
-					// Park the stream for good and become the pump.
-					this.#stdin.off("data", this.#onData);
-					this.#stdinStallTimer = undefined;
-					clearInterval(timer);
-					this.#armAdoptedStdinPump();
-				} else {
-					if (action === "reattach") {
-						this.#stdin.off("data", this.#onData);
-						this.#stdin.on("data", this.#onData);
-					}
-					this.#stdin.resume();
-				}
-				if (delivered) {
-					logger.warn("stdin stall watchdog: delivered queued input directly", { delivered });
-				}
-			} catch (err) {
-				logger.error("stdin stall watchdog re-arm failed", { err: String(err) });
-			}
-		}, STDIN_STALL_POLL_MS);
-		timer.unref?.();
-		this.#stdinStallTimer = timer;
-	}
-
-	/**
-	 * Direct input pump for a stream proven unusable: the stream stays
-	 * paused with no listeners, and a fast timer moves bytes from the kernel
-	 * queue to the data handler. Input latency is one tick.
-	 */
-	#armAdoptedStdinPump(): void {
-		const timer = setInterval(() => {
-			if (!this.#started) return;
-			const queued = ttyInputQueueBytes();
-			if (queued <= 0) return;
-			const delivered = ttyInputQueueRead(this.#onData);
-			if (delivered) {
-				logger.warn("stdin stall watchdog: adopted pump delivered input", { delivered });
-			}
-		}, STDIN_ADOPTED_POLL_MS);
-		timer.unref?.();
-		this.#stdinStallTimer = timer;
-	}
-
-	#disarmStdinStallWatchdog(): void {
-		if (this.#stdinStallTimer) {
-			clearInterval(this.#stdinStallTimer);
-			this.#stdinStallTimer = undefined;
-		}
-		this.#stdinStall.reset();
-	}
 
 	#osSize(): { columns: number; rows: number } {
 		const columns = this.#stdout.columns;

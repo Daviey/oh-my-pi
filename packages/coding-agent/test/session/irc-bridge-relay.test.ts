@@ -1,4 +1,3 @@
-import { randomUUID as crypto_randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
@@ -125,12 +124,12 @@ describe("IrcBridge with a streaming recipient", () => {
 		}
 	});
 });
-	it("drops a redelivered msg.id (persisted seen-set idempotency)", async () => {
-		const { bridge, woken } = makeBridge(false);
-		const msg = { id: `dup-${crypto.randomUUID()}`, from: "B", to: "A", body: "once only", ts: Date.now() };
-		const first = await bridge.deliver(msg);
-		const second = await bridge.deliver({ ...msg });
-		expect(first).toBe("woken");
-		expect(second).toBe("injected"); // second delivery of the same id drops
-		expect(woken).toHaveLength(1); // only the first woke a turn
-	});
+it("drops a redelivered msg.id (persisted seen-set idempotency)", async () => {
+	const { bridge, woken } = makeBridge(false);
+	const msg = { id: `dup-${crypto.randomUUID()}`, from: "B", to: "A", body: "once only", ts: Date.now() };
+	const first = await bridge.deliver(msg);
+	const second = await bridge.deliver({ ...msg });
+	expect(first).toBe("woken");
+	expect(second).toBe("injected"); // second delivery of the same id drops
+	expect(woken).toHaveLength(1); // only the first woke a turn
+});

@@ -137,7 +137,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	firepass: config => firepassModelManagerOptions(config),
 	fireworks: config => fireworksModelManagerOptions(config),
 	"fireworks-nexus": config => fireworksNexusModelManagerOptions(config),
-	"github-copilot": config => githubCopilotModelManagerOptions(config),
+	"github-copilot": config => githubCopilotModelManagerOptions(config, true),
 	"gitlab-duo-agent": config => gitLabDuoWorkflowModelManagerOptions(config),
 	"gmi-cloud": config => gmiCloudModelManagerOptions(config),
 	google: config => googleModelManagerOptions(config),

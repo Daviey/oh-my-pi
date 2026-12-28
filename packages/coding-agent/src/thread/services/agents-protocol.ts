@@ -77,7 +77,7 @@ export type AgentLifecycleProtocol = {
 
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">, opts?: { suppressRelay?: boolean }], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
@@ -98,4 +98,7 @@ export type IrcBusProtocol = {
 	attachReceiver: RpcMethod<[agentId: string, receive: IrcReceiver], () => void>;
 	hasReceiver: RpcMethod<[agentId: string], boolean>;
 	handToReceiver: RpcMethod<[agentId: string, message: Pick<IrcMessage, "from" | "body">], void>;
+	onSendSubscribe: RpcMethod<[listener: (message: IrcMessage) => void], () => void>;
+	onDeliverSubscribe: RpcMethod<[listener: (message: IrcMessage) => void], () => void>;
+	redeliver: RpcMethod<[agentId: string, message: IrcMessage], void>;
 };

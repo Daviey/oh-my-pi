@@ -15,9 +15,9 @@ export const cfgHubSystemScopeEnabled = register({
 		group: "Hub",
 		label: "System-Scope Hub",
 		description:
-			"Relay agent IRC across omp processes on this machine via a per-user broker daemon. " +
-			"SECURITY: enabling lets any same-uid local process message and steer your agents. " +
-			"Off (default) keeps IRC strictly in-process.",
+			"Relay agent IRC through the additional system-scope hub on this machine or a trusted MQTT fleet. " +
+			"SECURITY: enabling lets any same-uid or MQTT-area peer message and steer your agents. " +
+			"Off (default) disables this hub only; upstream cross-instance agentMesh messaging remains enabled by default.",
 	},
 });
 
@@ -63,7 +63,7 @@ export const cfgHubArea = register({
 		label: "Hub Area",
 		description:
 			"Named topic namespace on the shared broker (non-unix transports). Peers only see " +
-			"each other when configured into the same area; empty uses \"default\".",
+			'each other when configured into the same area; empty uses "default".',
 	},
 });
 
@@ -79,7 +79,6 @@ export function redactHubUrl(url: string): string {
 		return url.replace(/\/\/[^/@]+@/, "//");
 	}
 }
-
 
 export const cfgHubSystemScopeSocketPath = register({
 	id: "hub.systemScope.socketPath",

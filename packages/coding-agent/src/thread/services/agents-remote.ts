@@ -13,7 +13,9 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
 import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import type { HubClientLike } from "../../irc/remote/client";
 import type { IrcBusApi } from "../../irc/bus";
+import type { IrcMessage } from "../../irc/irc-types";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
@@ -171,5 +173,52 @@ export class RemoteIrcBus
 		attachReceiver: "callSync",
 		hasReceiver: "callSync",
 		handToReceiver: "call",
+		redeliver: "callSync",
 	})
-	implements IrcBusApi {}
+	implements IrcBusApi
+{
+	readonly #onSendListeners: ForwardedListeners<[IrcMessage]>;
+	readonly #onDeliverListeners: ForwardedListeners<[IrcMessage]>;
+
+	constructor(remote: RemoteObject<IrcBusProtocol>) {
+		super(remote);
+		this.#onSendListeners = new ForwardedListeners("irc-bus.send", forward =>
+			remote.callSync("onSendSubscribe", forward),
+		);
+		this.#onDeliverListeners = new ForwardedListeners("irc-bus.deliver", forward =>
+			remote.callSync("onDeliverSubscribe", forward),
+		);
+	}
+
+	onSend(listener: (message: IrcMessage) => void): () => void {
+		return this.#onSendListeners.add(listener);
+	}
+
+	onDeliver(listener: (message: IrcMessage) => void): () => void {
+		return this.#onDeliverListeners.add(listener);
+	}
+
+	takeMatching(agentId: string, predicate: (message: IrcMessage) => boolean): IrcMessage | undefined {
+		const skipped: IrcMessage[] = [];
+		try {
+			for (;;) {
+				const message = this.take(agentId);
+				if (!message) return undefined;
+				if (predicate(message)) return message;
+				skipped.push(message);
+			}
+		} finally {
+			for (let i = skipped.length - 1; i >= 0; i--) this.redeliver(agentId, skipped[i]!);
+		}
+	}
+
+	attachHubClient(_client: HubClientLike): void {
+		throw new Error("The system hub client is owned by the main thread");
+	}
+
+	setHubRequestHandler(
+		_handler: ((msg: IrcMessage, from: string) => Promise<IrcMessage | null> | IrcMessage | null) | null,
+	): void {
+		throw new Error("The system hub request handler is owned by the main thread");
+	}
+}

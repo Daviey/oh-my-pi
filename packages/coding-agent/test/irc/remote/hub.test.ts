@@ -15,8 +15,6 @@ function identity(agentId: string, project: string) {
 	return { agentId, project, status: "running" as const, pid: process.pid };
 }
 
-
-
 /** Raw socket client for protocol-level assertions. */
 class RawPeer {
 	#socket: net.Socket;
@@ -216,7 +214,11 @@ describe("hub broker protocol", () => {
 		const aList = (aRoster as { roster?: { agentId: string }[] }).roster ?? [];
 		expect(aList.some(e => e.agentId === "main")).toBe(true);
 		// Publish from B fans out to A (deliver frame arrives).
-		b.write({ type: "publish", msg: { id: "m1", from: "main", to: "main", body: "hi", ts: Date.now() }, targets: [{ agentId: "main", project: "proj-x" }] });
+		b.write({
+			type: "publish",
+			msg: { id: "m1", from: "main", to: "main", body: "hi", ts: Date.now() },
+			targets: [{ agentId: "main", project: "proj-x" }],
+		});
 		const delivered = await a.next();
 		expect(delivered.type).toBe("deliver");
 		a.end();
@@ -347,7 +349,6 @@ describe("hub broker protocol", () => {
 		a.end();
 		b.end();
 	}, 10_000);
-
 });
 
 describe("hub client", () => {

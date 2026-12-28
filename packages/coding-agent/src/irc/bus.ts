@@ -253,7 +253,7 @@ export class IrcBus implements IrcBusApi {
 	async send(msg: IrcSend, opts?: { suppressRelay?: boolean }): Promise<IrcDeliveryReceipt> {
 		const { localOnly, ...payload } = msg;
 		const message: IrcMessage = { ...payload, id: payload.id ?? Snowflake.next(), ts: Date.now() };
-		for (const listener of [...this.#sendListeners]) {
+		for (const listener of this.#sendListeners) {
 			try {
 				listener(message);
 			} catch {
@@ -419,7 +419,10 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean; suppressRelay?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(
+		message: IrcMessage,
+		options: { localOnly?: boolean; suppressRelay?: boolean },
+	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -643,7 +646,7 @@ export class IrcBus implements IrcBusApi {
 	/** Fan out to deliver listeners (mirrors the send-listener loop; a
 	 *  throwing observer never blocks delivery). */
 	#notifyDeliver(message: IrcMessage): void {
-		for (const listener of [...this.#deliverListeners]) {
+		for (const listener of this.#deliverListeners) {
 			try {
 				listener(message);
 			} catch {

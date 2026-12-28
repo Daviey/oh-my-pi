@@ -2,7 +2,7 @@ import { type OutputMeta } from "../output-meta-format";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
-import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
 
 /** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -24,7 +24,7 @@ export function isOpenWaitDetails(details: unknown): boolean {
 }
 
 /** Coordination details retained by wait and background job operations. */
-export type CoordinationOp = "send" | "wait" | "cancel";
+export type CoordinationOp = "send" | "wait" | "cancel" | "request";
 
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
@@ -142,6 +142,7 @@ export interface CoordinationDetails {
 	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 	toLabel?: string;
 	receipts?: IrcDeliveryReceipt[];
+	waited?: IrcMessage;
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];
 	/** Running subagents not represented by a job row in this result. */

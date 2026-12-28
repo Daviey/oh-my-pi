@@ -11,12 +11,14 @@
  *
  * Terminal look: `omp.divider` / `omp.marker.*` (`src/ui/styles/messages/divider.ts`).
  */
+
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { formatIdleCompactionLabel, type IdleCompactionMarkerInfo } from "../../../session/compaction/labels";
+import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
 
 /** What a divider shows and how the terminal draws it. */
 export interface DividerProps {
@@ -98,20 +100,6 @@ export function IdleCompactionMarker(props: { info: IdleCompactionMarkerInfo }):
 	const label = () => formatIdleCompactionLabel(props.info, currentTheme().symbols);
 	return <section role="omp.compaction" head={() => [{ t: label(), s: "muted" }]} term={() => ({ label: label() })} />;
 }
-
-/** The provider served `served` where `requested` was asked for. */
-export interface ServedModelMismatch {
-	readonly requested: string;
-	readonly served: string;
-	readonly provider: string;
-	readonly upstreamProvider?: string;
-	readonly routingReport?: {
-		readonly route: string;
-		readonly reason: string;
-		readonly failovers: readonly { readonly provider: string }[];
-	};
-}
-
 /** The served-model marker. */
 export function ServedModelMarker(props: { info: ServedModelMismatch }): JSXNode {
 	const { requested, served, provider, upstreamProvider, routingReport } = props.info;
