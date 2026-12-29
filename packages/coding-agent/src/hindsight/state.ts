@@ -38,6 +38,12 @@ export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
 
 const RETAIN_FLUSH_BATCH_SIZE = 16;
 const RETAIN_FLUSH_INTERVAL_MS = 5_000;
+/**
+ * Minimum wall-clock gap between two `auto` transcript retains. Full-session mode re-sends
+ * the whole (growing) transcript each time; without a floor, a fast-turning session floods
+ * hindsight's queue with near-identical full-payload ops (see the Oct 2026 duplicate storm).
+ */
+const AUTO_RETAIN_MIN_INTERVAL_MS = 10 * 60 * 1000;
 const RETAIN_RETRY_MAX_MS = 30 * 60 * 1000;
 const OPERATION_POLL_INITIAL_MS = 1_000;
 const OPERATION_POLL_MAX_MS = 30 * 60 * 1000;
@@ -446,6 +452,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	// or silently retaining nothing forever. Hashing is orders of magnitude
 	// cheaper than the re-formatting this cache avoids.
 	#lastRetainedPrefixKey: string = "";
+	/** Wall-clock time of the last successful `auto` retain; debounces full-transcript re-sends. */
+	#lastAutoRetainSentAt?: number;
 	/** In-flight transcript retain run; see {@link #requestRetain}. */
 	#retainRun?: Promise<void>;
 	/** Retain requested while {@link #retainRun} is in flight; the strongest request wins. */
@@ -766,6 +774,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
 		if (!this.config.autoRetain) return;
+		// Debounce full-transcript re-sends: a fast session crossing retainEveryNTurns
+		// every few seconds otherwise re-sends the whole (growing) transcript per gate
+		// pass, flooding the queue with near-identical full-payload ops (the Oct 2026
+		// storm: 4,426 same-key ops from one 10-hour session). A skip is cheap: the
+		// next turn's agent_end re-runs this gate with the same accumulated turns, and
+		// `remaining` (session end) is exempt — it must fire regardless of wall clock.
+		if (kind === "auto" && this.#lastAutoRetainSentAt !== undefined) {
+			if (Date.now() - this.#lastAutoRetainSentAt < AUTO_RETAIN_MIN_INTERVAL_MS) return;
+		}
 		const signal = kind === "remaining" ? this.#remainingSignal : undefined;
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		const manager = this.session.sessionManager;
@@ -791,6 +808,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					: undefined,
 			);
 			this.lastRetainedTurn = userTurns;
+			if (kind === "auto") this.#lastAutoRetainSentAt = Date.now();
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
 					providerSessionId: this.sessionId,
