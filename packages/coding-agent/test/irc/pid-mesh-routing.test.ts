@@ -3,6 +3,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as meshModule from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
+import * as hubManager from "@oh-my-pi/pi-coding-agent/irc/remote/hub-manager";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 
 /**
@@ -16,6 +17,10 @@ import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-coding-agent/irc/irc-types
  * 2. When a hub client IS attached, IrcBus.send's early broker publish
  *    targeted `{agentId: "<pid>"}` — broker agentIds are never pids — and its
  *    "unknown-agent" shadowed the mesh path that actually delivers.
+ * 3. Run mode binds no agent mesh (interactive/RPC only, main.ts), so pid
+ *    forms must also resolve against the hub roster — the broker narrows
+ *    targets by pid (HubTarget.pid) — or they fail closed even with the peer
+ *    registered (observed live 2026-12-31: both send and request legs).
  */
 
 const PEER_PID = 999_999;
@@ -108,6 +113,45 @@ describe("pid-form addressing routes via the mesh", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.content[0]!.text).toContain("not reachable");
+		expect(result.content[0]!.text).toContain("may be stale");
+	});
+
+	it("a bare pid resolves via the hub roster when no mesh exists (run mode binds none)", async () => {
+		const publish = vi.fn(async () => ({ results: [{ to: "Main", ok: true }] }));
+		spies.push(vi.spyOn(hubManager, "currentHubClient").mockReturnValue({ publish } as never));
+		spies.push(
+			vi.spyOn(hubManager, "hubRoster").mockResolvedValue([
+				{
+					agentId: "Main",
+					project: "ns-peer",
+					status: "running" as const,
+					pid: PEER_PID,
+					remote: true as const,
+				},
+			]),
+		);
+
+		const result = await executeSend(
+			{ registry: AgentRegistry.global(), senderId: "Main", sessionFileHint: null },
+			{ to: String(PEER_PID), message: "status?" },
+		);
+
+		expect(result.isError).toBe(false);
+		expect(result.content[0]!.text).toBe(`Delivered to Main (pid ${PEER_PID}).`);
+		expect(publish).toHaveBeenCalledTimes(1);
+		const targets = (publish.mock.calls[0] as unknown as [unknown, Array<Record<string, unknown>>])[1];
+		expect(targets).toEqual([{ project: "ns-peer", agentId: "Main", pid: PEER_PID }]);
+	});
+
+	it("a bare pid with no hub roster row and no mesh falls to the staleness-aware error", async () => {
+		spies.push(vi.spyOn(hubManager, "hubRoster").mockResolvedValue([]));
+
+		const result = await executeSend(
+			{ registry: AgentRegistry.global(), senderId: "Main", sessionFileHint: null },
+			{ to: String(PEER_PID), message: "status?" },
+		);
+
+		expect(result.isError).toBe(true);
 		expect(result.content[0]!.text).toContain("may be stale");
 	});
 });

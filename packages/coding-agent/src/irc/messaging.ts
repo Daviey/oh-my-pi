@@ -15,7 +15,7 @@ import { currentHubClient, electionSnapshot, ensureHubClient, hubRoster, isHubEn
 import type { HubRosterRow } from "./remote/hub-manager";
 import type { ForumFrame } from "./remote/protocol";
 import { hubProjectNamespace } from "./remote/broker";
-import { peerLiveness } from "./mesh-protocol";
+import { parsePeerAddress, peerLiveness } from "./mesh-protocol";
 import type { IrcMessage } from "./irc-types";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
@@ -142,6 +142,30 @@ export async function executeSend(
 	const ownNamespace = hubProjectNamespace(process.cwd());
 	const sameProjectPeers = remotePeers.filter(row => row.project === ownNamespace);
 	if (sameProjectPeers.length > 0) (registry as AgentRegistry).setHubPeers(hubRowsToRefs(sameProjectPeers));
+
+	// Bare numeric pid form (`agent://<pid>`, `agent://request/<pid>`): a pid
+	// names a process, not a local agent. Resolve it against the live hub
+	// roster — the broker narrows targets by pid (HubTarget.pid), so the form
+	// works wherever the peer is registered, including hosts with no agent
+	// mesh (run mode binds none). No roster row: the bus's mesh path (or its
+	// staleness-aware error) answers instead. (Observed live 2026-12-31: both
+	// mesh-less send and request legs fail-closed without this resolution.)
+	const pidForm = parsePeerAddress(to);
+	if (!isBroadcast && pidForm && !pidForm.id && !registry.get(to)) {
+		const row = remotePeers.find(candidate => candidate.pid === pidForm.pid);
+		if (row) {
+			return sendPidScoped({
+				senderId,
+				message,
+				pid: pidForm.pid,
+				agentId: row.agentId,
+				remotePeers,
+				messageId: params.messageId,
+				replyTo: params.replyTo ?? autoReplyTo(row.agentId),
+				urgent: params.urgent,
+			});
+		}
+	}
 
 	if (projectScoped) {
 		return sendProjectScoped({
