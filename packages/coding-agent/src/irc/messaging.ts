@@ -628,12 +628,19 @@ async function sendSessionScoped(deps: {
 	urgent?: boolean;
 }): Promise<AgentToolResult<CoordinationDetails>> {
 	const { senderId, message, sessionId, agentId, remotePeers } = deps;
-	const client = currentHubClient();
-	const row = remotePeers.find(candidate => candidate.sessionId === sessionId && candidate.agentId === agentId);
-	if (!client || !row) {
-		const reason = !client
-			? "the system-scope hub is not connected"
-			: `no session "${agentId}" with sessionId ${sessionId}`;
+	// The snapshot passed in may predate the peer's registration (executeSend
+	// pulled it before this send), and the client may be mid-reconnect: re-pull
+	// the live roster, and try to connect once, before failing on either.
+	let client = currentHubClient();
+	if (!client) client = await ensureHubClient();
+	let row = remotePeers.find(candidate => candidate.sessionId === sessionId && candidate.agentId === agentId);
+	if (!row && client) {
+		row = (await hubRoster()).find(candidate => candidate.sessionId === sessionId && candidate.agentId === agentId);
+	}
+	if (!client) {
+		const reason = !isHubEnabled()
+			? "session:<id> addressing requires the system-scope hub — enable hub.systemScope.enabled"
+			: "the system-scope hub broker is not connected (reconnect ladder active; retry shortly)";
 		return coordinationErrorResult(`Failed: ${reason}.`, {
 			op: "send",
 			from: senderId,
