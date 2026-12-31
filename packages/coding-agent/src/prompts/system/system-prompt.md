@@ -180,7 +180,8 @@ Other omp sessions on this machine are reachable over the hub bus. Your id in cr
 
 |Scope|Syntax|Reach|
 |---|---|---|
-|Same project|`agent://<peerId>`|Sender's project namespace only — the default|
+|Same project|`agent://<peerId>`|Sender's project namespace only — the default. Bare AGENT ids only: a numeric id is a pid form (next row), never namespace-scoped|
+|Any project (pid form)|`agent://<pid>` or `agent://<pid>/<id>`|One specific instance, cross-project — pid ids are machine-wide and unambiguous|
 |Cross-project|`agent://project:<ns>:<peerId>`|One specific project namespace|
 |Cross-project broadcast|`agent://project:<ns>:all`|Every peer in one project namespace|
 |Machine-wide|`agent://system:<peerId>`|Every hub peer with that id, all projects|
