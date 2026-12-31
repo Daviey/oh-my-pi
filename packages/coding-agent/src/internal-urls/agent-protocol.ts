@@ -41,7 +41,7 @@ import {
 	renderBoard,
 } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
-import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
+import { formatPeerAddress, peerLiveness, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import { currentHubClient } from "../irc/remote/hub-manager";
 import type { ForumFrame } from "../irc/remote/protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -100,10 +100,28 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 }
 
 /**
- * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
- * what that instance advertises of its cwd, session and last activity.
+ * A roster peer plus this process's own check of its owner and transcript: the
+ * advertised state can be stale, `pidAlive` and `transcriptAgeMs` cannot.
  */
-function peerLines(peers: MeshPeer[], now: number): string {
+export interface PeerEntry extends MeshPeer {
+	/** `process.kill(pid, 0)` reached the owning process; false for a dead or reaped pid. */
+	pidAlive: boolean;
+	/** Age of the peer's root transcript, or null when it has none or the file is unreadable. */
+	transcriptAgeMs: number | null;
+}
+
+/** Roster peers with liveness verified from this process before rendering. */
+export async function resolvePeerEntries(peers: MeshPeer[]): Promise<PeerEntry[]> {
+	return Promise.all(peers.map(async peer => ({ ...peer, ...(await peerLiveness(peer.pid, peer.sessionFile)) })));
+}
+
+/**
+ * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
+ * what that instance advertises of its cwd, session and last activity, plus
+ * this process's own liveness check (`process live` / `PROCESS DEAD` and the
+ * transcript's mtime age, `transcript missing` when unreadable).
+ */
+export function peerLines(peers: PeerEntry[], now: number): string {
 	return peers
 		.map(peer => {
 			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
@@ -111,6 +129,14 @@ function peerLines(peers: MeshPeer[], now: number): string {
 			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
 			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
 			else if (peer.sessionId) details.push(`session ${peer.sessionId} (not persisted)`);
+			details.push(peer.pidAlive ? "process live" : "PROCESS DEAD");
+			if (peer.sessionFile) {
+				details.push(
+					peer.transcriptAgeMs !== null
+						? `transcript ${formatDuration(Math.max(0, peer.transcriptAgeMs))} ago`
+						: "transcript missing",
+				);
+			}
 			if (peer.lastActivity !== undefined) {
 				details.push(`last activity ${formatDuration(Math.max(0, now - peer.lastActivity))} ago`);
 			}
@@ -119,8 +145,8 @@ function peerLines(peers: MeshPeer[], now: number): string {
 		.join("\n");
 }
 
-/** {@link MeshPeer} as `agent://peers?json` lists it: a stable shape for external tools. */
-function peerJson(peer: MeshPeer) {
+/** {@link PeerEntry} as `agent://peers?json` lists it: a stable shape for external tools. */
+export function peerJson(peer: PeerEntry) {
 	return {
 		pid: peer.pid,
 		project: peer.project,
@@ -129,13 +155,15 @@ function peerJson(peer: MeshPeer) {
 		sessionFile: peer.sessionFile,
 		status: peer.status,
 		lastActivity: peer.lastActivity ?? null,
+		pidAlive: peer.pidAlive,
+		transcriptAgeMs: peer.transcriptAgeMs,
 		title: peer.title ?? null,
 		agents: peer.agents,
 	};
 }
 
 /** {@link peerLines} under one heading per project, `own` first. */
-function peersByProject(peers: MeshPeer[], own: string | undefined, now: number): string {
+function peersByProject(peers: PeerEntry[], own: string | undefined, now: number): string {
 	const groups = [...Map.groupBy(peers, peer => peer.project)];
 	groups.sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b));
 	return groups
@@ -697,12 +725,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Roster of the other omp instances: this project's, or every project's with
 	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
 	 */
-	#resolvePeers(url: InternalUrl): InternalResource {
+	async #resolvePeers(url: InternalUrl): Promise<InternalResource> {
 		const mesh = agentMesh();
 		const all = url.searchParams.has("all");
 		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		// Advertised state can lie (see the 2026-12-31 incident); liveness is verified here.
+		const entries = await resolvePeerEntries(peers);
 		if (url.searchParams.has("json")) {
-			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			const content = `${JSON.stringify(entries.map(peerJson), null, 2)}\n`;
 			return {
 				url: url.href,
 				content,
@@ -718,7 +748,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
 		} else {
 			const now = Date.now();
-			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
+			const list = all ? peersByProject(entries, mesh?.project, now) : peerLines(entries, now);
 			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
 		}
 		return {

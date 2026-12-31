@@ -74,6 +74,22 @@ export class WakeBudget {
 
 const RECEIPT_TIMEOUT_MS = 40_000;
 const REJOIN_DELAY_MS = 1_000;
+/** While connected, state is republished at least this often, so a roster consumer never sees a stale snapshot. */
+const REPUBLISH_INTERVAL_MS = 30_000;
+
+/**
+ * Last-activity stamp a roster consumer should see: while a run is open the
+ * instance is streaming right now, so advertise the publish time; otherwise
+ * the registry's stamp, which only moves on status transitions — an
+ * idle-but-alive session never re-stamps it at all.
+ */
+export function advertisedLastActivity(
+	registryLastActivity: number | undefined,
+	runStartedAt: number | undefined,
+	now: number = Date.now(),
+): number | undefined {
+	return runStartedAt !== undefined ? now : registryLastActivity;
+}
 
 /** The mesh link of this process. */
 export class AgentMesh {
@@ -93,6 +109,7 @@ export class AgentMesh {
 	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
 	readonly #wakes = new WakeBudget();
 	#publishQueued = false;
+	#republishTimer: NodeJS.Timeout | undefined;
 
 	constructor(projectDir: string, session: AgentSession) {
 		this.#projectDir = projectDir;
@@ -187,6 +204,10 @@ export class AgentMesh {
 	}
 
 	#clearConnection(): void {
+		if (this.#republishTimer) {
+			clearInterval(this.#republishTimer);
+			this.#republishTimer = undefined;
+		}
 		this.#tunnel = undefined;
 		this.#peers.clear();
 		const lease = this.#lease;
@@ -262,6 +283,9 @@ export class AgentMesh {
 			},
 		);
 		this.#publishState();
+		// The registry stamp goes stale during long turns and idle-but-alive sessions never re-stamp it.
+		this.#republishTimer = setInterval(() => this.#publishState(), REPUBLISH_INTERVAL_MS);
+		this.#republishTimer.unref();
 	}
 
 	/** Publish state once per microtask, however many changes land in it. */
@@ -298,7 +322,7 @@ export class AgentMesh {
 				sessionId: sessionManager.getSessionId(),
 				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
-				lastActivity: main?.lastActivity,
+				lastActivity: advertisedLastActivity(main?.lastActivity, this.#session.runStartedAt),
 				agents,
 				title: sessionManager.getSessionName(),
 			},

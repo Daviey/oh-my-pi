@@ -15,6 +15,7 @@ import { currentHubClient, electionSnapshot, ensureHubClient, hubRoster, isHubEn
 import type { HubRosterRow } from "./remote/hub-manager";
 import type { ForumFrame } from "./remote/protocol";
 import { hubProjectNamespace } from "./remote/broker";
+import { peerLiveness } from "./mesh-protocol";
 import type { IrcMessage } from "./irc-types";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
@@ -667,6 +668,13 @@ async function sendSessionScoped(deps: {
 			to: `session:${sessionId}`,
 		});
 	}
+	if (!row) {
+		return coordinationErrorResult(`Failed: no session "${agentId}" with sessionId ${sessionId}.`, {
+			op: "send",
+			from: senderId,
+			to: `session:${sessionId}`,
+		});
+	}
 	const hubMessage = {
 		from: senderId,
 		to: agentId,
@@ -1021,7 +1029,15 @@ export async function peerDirectory(): Promise<{
 	/** Election telemetry since hub attach — split-brain triage at a glance. */
 	electionStats?: { claimsSeen: number; claimsRejected: number; abdicationsSeen: number; roleFlips: number };
 	peers: Array<
-		Pick<HubRosterRow, "agentId" | "project" | "status" | "pid" | "sessionId" | "specialism" | "role" | "lastSeen">
+		Pick<
+			HubRosterRow,
+			"agentId" | "project" | "status" | "pid" | "sessionId" | "specialism" | "role" | "lastSeen"
+		> & {
+			/** This process's own check of the row's owner; advertised state can be stale. */
+			pidAlive: boolean;
+			/** Age of the peer's root transcript; null when it has none or the file is unreadable. */
+			transcriptAgeMs: number | null;
+		}
 	>;
 } | null> {
 	// null when the hub is disabled OR disconnected — same signal; callers
@@ -1030,12 +1046,18 @@ export async function peerDirectory(): Promise<{
 	if (!isHubEnabled() || !currentHubClient()) return null;
 	const peers = await hubRoster();
 	const snap = electionSnapshot();
+	// Advertised rows can outlive their owner; `pidAlive` and `transcriptAgeMs`
+	// are this process's own check, so the roster is self-verifying (2026-12-31
+	// incident: every row showed a frozen "last activity 1d2h ago").
+	const peersWithLiveness = await Promise.all(
+		peers.map(async row => ({ row, liveness: await peerLiveness(row.pid, row.sessionFile) })),
+	);
 	return {
 		ownNamespace: ownProjectNamespace(),
 		ownRole: snap.role,
 		leaderSessionId: snap.leaderSessionId,
 		...(snap.stats ? { electionStats: snap.stats } : {}),
-		peers: peers.map(row => ({
+		peers: peersWithLiveness.map(({ row, liveness }) => ({
 			agentId: row.agentId,
 			project: row.project,
 			status: row.status,
@@ -1044,6 +1066,8 @@ export async function peerDirectory(): Promise<{
 			...(row.specialism ? { specialism: row.specialism } : {}),
 			...(row.role ? { role: row.role } : {}),
 			...(row.lastSeen ? { lastSeen: row.lastSeen } : {}),
+			pidAlive: liveness.pidAlive,
+			transcriptAgeMs: liveness.transcriptAgeMs,
 		})),
 	};
 }

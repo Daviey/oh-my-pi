@@ -11,6 +11,7 @@
  *
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
+import * as fs from "node:fs/promises";
 import type { AgentStatus } from "../registry/agent-hub-types";
 import type { IrcDeliveryReceipt } from "./irc-types";
 
@@ -40,8 +41,10 @@ export interface MeshState {
 	cwd?: string;
 	status: AgentStatus | "unknown";
 	/**
-	 * Epoch ms of the main agent's last activity the registry recorded, as of this
-	 * publish. Republished on status transitions, not per event. Optional: older builds omit it.
+	 * Epoch ms of the main agent's last activity as of this publish: the publish
+	 * time while a run is open, else the registry's last recorded stamp. Moves
+	 * on status transitions and the periodic republish, not per event.
+	 * Optional: older builds omit it.
 	 */
 	lastActivity?: number;
 	agents: MeshSubagent[];
@@ -86,6 +89,42 @@ export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8
 	};
 }
 
+/**
+ * Whether the process behind `pid` is alive: one signal-0 probe, skipped for
+ * this process itself. Roster rows can outlive their owner (stale snapshots,
+ * pruned-but-not-yet-gone brokers), so every peers surface re-verifies.
+ */
+export function isPidAlive(pid: number): boolean {
+	if (pid === process.pid) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Independently verified liveness of one roster peer: the pid probe plus the
+ * transcript's mtime age (`null` when there is no transcript or it is
+ * unreadable). Owner-PID + transcript mtime are the authoritative liveness
+ * signals (see the check-omp-session-liveness doctrine); advertised roster
+ * state is not.
+ */
+export async function peerLiveness(
+	pid: number,
+	sessionFile: string | null | undefined,
+): Promise<{ pidAlive: boolean; transcriptAgeMs: number | null }> {
+	let transcriptAgeMs: number | null = null;
+	if (sessionFile) {
+		try {
+			transcriptAgeMs = Date.now() - (await fs.stat(sessionFile)).mtimeMs;
+		} catch {
+			transcriptAgeMs = null;
+		}
+	}
+	return { pidAlive: isPidAlive(pid), transcriptAgeMs };
+}
 /** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`. */
 export interface PeerAddress {
 	pid: number;
