@@ -262,7 +262,10 @@ export class IrcBus implements IrcBusApi {
 		}
 		// Local recipients take the in-process path synchronously — no await
 		// before #deliver, so park cancel-window timing is unchanged. Only unknown ids consult the hub.
-		if (this.#hubClient && !this.#registry.get(message.to)) {
+		// Numeric pid[/id] targets are mesh peer-address forms: the broker roster's
+		// agentIds are never pids, so a hub consult would return "unknown-agent"
+		// and shadow the mesh path that actually delivers.
+		if (this.#hubClient && !this.#registry.get(message.to) && !parsePeerAddress(message.to)) {
 			const hubReceipt = await this.#deliverViaHub(message);
 			if (hubReceipt) return hubReceipt;
 		}
@@ -424,8 +427,13 @@ export class IrcBus implements IrcBusApi {
 		options: { localOnly?: boolean; suppressRelay?: boolean },
 	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
-		const mesh = ref || options.localOnly ? undefined : agentMesh();
-		const peer = mesh && parsePeerAddress(message.to);
+		const peerAddress = parsePeerAddress(message.to);
+		// A numeric pid[/id] target is a mesh peer-address form: consult the mesh
+		// even under `localOnly` (an executeRequest to a bare pid must not fail
+		// closed on a live peer) — the mesh answers definitively ("No live omp
+		// instance with pid X"). Non-numeric unknown ids keep the local-only gate.
+		const mesh = ref || (options.localOnly && !peerAddress) ? undefined : agentMesh();
+		const peer = mesh && peerAddress;
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
@@ -435,7 +443,9 @@ export class IrcBus implements IrcBusApi {
 			return {
 				to: message.to,
 				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
+				error:
+					`Unknown agent "${message.to}" — the local roster may be stale. ` +
+					`Check agent://peers and mesh liveness, retry, or address the peer via session:/pid: scope.`,
 			};
 		}
 		// Advisor refs are observability-only transcripts, never messageable peers.

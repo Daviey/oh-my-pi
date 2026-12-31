@@ -230,7 +230,11 @@ export async function executeSend(
 			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
 		text =
 			receipt.outcome === "failed"
-				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
+				? `Failed: ${to} ${
+						unavailable
+							? "is not reachable — local roster miss (may be stale; check agent://peers and retry, or address via session:/pid: scope)"
+							: "could not receive the message"
+					}. ${receipt.error ?? ""}`.trimEnd()
 				: receipt.outcome === "revived"
 					? `Queued for ${to} (was parked; revived).`
 					: `Delivered to ${to}.`;
