@@ -143,6 +143,34 @@ describe("pid-form addressing routes via the mesh", () => {
 		expect(targets).toEqual([{ project: "ns-peer", agentId: "Main", pid: PEER_PID }]);
 	});
 
+	it("a bare pid with a sessioned roster row targets the session id, not the pid (MQTT-safe)", async () => {
+		// MQTT transports reject pid-only targets (host-local namespace): the
+		// resolution must qualify by the row's stable session id when it has one.
+		const publish = vi.fn(async () => ({ results: [{ to: "Main", ok: true }] }));
+		spies.push(vi.spyOn(hubManager, "currentHubClient").mockReturnValue({ publish } as never));
+		spies.push(
+			vi.spyOn(hubManager, "hubRoster").mockResolvedValue([
+				{
+					agentId: "Main",
+					project: "ns-peer",
+					status: "running" as const,
+					pid: PEER_PID,
+					sessionId: "sess-peer",
+					remote: true as const,
+				},
+			]),
+		);
+
+		const result = await executeSend(
+			{ registry: AgentRegistry.global(), senderId: "Main", sessionFileHint: null },
+			{ to: String(PEER_PID), message: "status?" },
+		);
+
+		expect(result.isError).toBe(false);
+		const targets = (publish.mock.calls[0] as unknown as [unknown, Array<Record<string, unknown>>])[1];
+		expect(targets).toEqual([{ project: "ns-peer", agentId: "Main", sessionId: "sess-peer" }]);
+	});
+
 	it("a bare pid with no hub roster row and no mesh falls to the staleness-aware error", async () => {
 		spies.push(vi.spyOn(hubManager, "hubRoster").mockResolvedValue([]));
 

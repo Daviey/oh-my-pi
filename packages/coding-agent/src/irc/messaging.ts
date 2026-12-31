@@ -646,7 +646,15 @@ async function sendPidScoped(deps: {
 		...(deps.urgent ? { urgent: deps.urgent } : {}),
 		...(deps.replyTo ? { replyTo: deps.replyTo } : {}),
 	};
-	const result = await client.publish(hubMessage, [{ project: row.project, agentId, pid }]);
+	// Prefer the row's stable session id in the target: MQTT transports
+	// reject pid-only targets (a host-local pid proves nothing cross-host —
+	// observed live 2026-12-31: every MQTT peer declined, "hub publish
+	// failed"). A pid-qualified target remains only for legacy peers that
+	// publish no session id, which the unix broker narrows fine.
+	const target = row.sessionId
+		? { project: row.project, agentId, sessionId: row.sessionId }
+		: { project: row.project, agentId, pid };
+	const result = await client.publish(hubMessage, [target]);
 	const ok = result?.results.some(entry => entry.ok) ?? false;
 	return {
 		content: [
