@@ -353,6 +353,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
+		latestDirectIn: (bus, agentId, from) => bus.latestDirectIn(agentId, from),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
 		wait: (bus, agentId, filter, timeoutMs, signal, options) =>
 			bus.wait(

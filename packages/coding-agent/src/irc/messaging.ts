@@ -63,6 +63,8 @@ export async function executeSend(
 		replyTo?: string;
 		progress?: boolean;
 		remote?: boolean;
+		/** Suppress reply auto-threading: a request is never a reply (the wire id IS the correlation id). */
+		noAutoReplyTo?: boolean;
 	},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
@@ -93,6 +95,18 @@ export async function executeSend(
 
 	if (isHubEnabled()) await ensureHubClient();
 	const remotePeers = await hubRoster();
+	// Auto-thread `replyTo`: without an explicit `?replyTo=`, a reply is
+	// correlated with the sender's latest unanswered direct inbound from the
+	// recipient, so `write agent://<sender>` alone answers the request it
+	// answers. Explicit `replyTo` always wins. Never auto-threaded: broadcasts,
+	// progress notes (they promise a later reply — an auto-threaded one would
+	// let the requester's wait consume the note as its answer), and requests
+	// (`noAutoReplyTo`: a request's wire id IS the correlation id, and a
+	// replyTo would stop the recipient's bus recording it as a direct ask).
+	const autoReplyTo = (fromName: string): string | undefined =>
+		isBroadcast || params.progress || params.noAutoReplyTo
+			? undefined
+			: (params.replyTo ?? IrcBus.global().latestDirectIn(senderId, fromName)?.id);
 	// agent://leader — reserved alias routing to the live lease holder. The
 	// election makes self-organization real only if members can actually
 	// reach their leader without knowing who it is.
@@ -118,7 +132,7 @@ export async function executeSend(
 			remotePeers,
 			messageId: params.messageId,
 			urgent: params.urgent,
-			replyTo: params.replyTo,
+			replyTo: params.replyTo ?? autoReplyTo(MAIN_AGENT_ID),
 		});
 	}
 
@@ -136,7 +150,7 @@ export async function executeSend(
 			remotePeers,
 			messageId: params.messageId,
 			urgent: params.urgent,
-			replyTo: params.replyTo,
+			replyTo: params.replyTo ?? autoReplyTo(projectScoped.agentId),
 		});
 	}
 
@@ -152,7 +166,7 @@ export async function executeSend(
 			remotePeers,
 			messageId: params.messageId,
 			urgent: params.urgent,
-			replyTo: params.replyTo,
+			replyTo: params.replyTo ?? autoReplyTo(sessionScoped.agentId),
 		});
 	}
 
@@ -169,7 +183,7 @@ export async function executeSend(
 			remotePeers,
 			urgent: params.urgent,
 			messageId: params.messageId,
-			replyTo: params.replyTo,
+			replyTo: params.replyTo ?? autoReplyTo(pidScoped.agentId),
 		});
 	}
 
@@ -182,7 +196,7 @@ export async function executeSend(
 			remotePeers,
 			messageId: params.messageId,
 			urgent: params.urgent,
-			replyTo: params.replyTo,
+			replyTo: params.replyTo ?? autoReplyTo(systemScoped.agentId),
 		});
 	}
 
@@ -200,7 +214,7 @@ export async function executeSend(
 					...(isBroadcast ? { broadcast: true } : {}),
 					...(params.progress ? { progress: true } : {}),
 					urgent: params.urgent,
-					replyTo: params.replyTo,
+					replyTo: params.replyTo ?? autoReplyTo(to),
 					...(params.messageId ? { id: params.messageId } : {}),
 				},
 				{ suppressRelay },
@@ -306,7 +320,13 @@ export async function executeRequest(
 		if (candidate.replyTo === requestId) deliveredReply = candidate;
 	});
 	try {
-		const sendResult = await executeSend(deps, { to, message, messageId: requestId, urgent: params.urgent });
+		const sendResult = await executeSend(deps, {
+			to,
+			message,
+			messageId: requestId,
+			urgent: params.urgent,
+			noAutoReplyTo: true,
+		});
 		if (sendResult.isError) {
 			return {
 				...sendResult,

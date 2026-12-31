@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
-import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
+import type { DirectInbound, IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
@@ -81,6 +81,7 @@ export type IrcBusProtocol = {
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
+	latestDirectIn: RpcMethod<[agentId: string, from: string], DirectInbound | undefined>;
 	wait: RpcMethod<
 		[
 			agentId: string,

@@ -165,6 +165,7 @@ export class RemoteIrcBus
 		sentSince: "callSync",
 		unansweredSends: "callSync",
 		lastMessageAt: "callSync",
+		latestDirectIn: "callSync",
 		wait: "call",
 		take: "callSync",
 		park: "callSync",

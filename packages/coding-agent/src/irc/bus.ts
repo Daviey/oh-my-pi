@@ -67,6 +67,16 @@ function excerptOf(body: string): string {
 	return text.length <= EXCERPT_MAX_CHARS ? text : `${text.slice(0, EXCERPT_MAX_CHARS - 1)}…`;
 }
 
+/** A received direct ask that may still be answered; see {@link IrcBusApi.latestDirectIn}. */
+export interface DirectInbound {
+	/** The ask's wire id — what a reply should thread as `replyTo`. */
+	id: string;
+	/** The asker's session id, when the transport stamped one; the unambiguous reply address. */
+	fromSessionId?: string;
+	/** Wall-clock `ts` of the ask. */
+	at: number;
+}
+
 /** A direct message still waiting for its answer; see {@link IrcBusApi.unansweredSends}. */
 export interface UnansweredSend {
 	/** The agent asked. */
@@ -94,6 +104,8 @@ export interface IrcBusApi {
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** When `from` last sent `to` a message that ends a wait of `to`'s (not broadcast, not progress); undefined if never. */
 	lastMessageAt(from: string, to: string): number | undefined;
+	/** The latest received direct ask (not broadcast/progress/relay, no `replyTo`) from `from` to `agentId` — the target a reply without explicit `replyTo` auto-threads to. */
+	latestDirectIn(agentId: string, from: string): DirectInbound | undefined;
 	/** Block until a message for `agentId` that `filter` accepts arrives; null on timeout. */
 	wait(
 		agentId: string,
@@ -192,6 +204,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
 	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	/** The latest received direct ask per recipient → sender; see {@link IrcBusApi.latestDirectIn}. */
+	readonly #latestDirectIn = new Map<string, Map<string, DirectInbound>>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 	readonly #receivers = new Map<string, IrcReceiver>();
@@ -420,6 +434,10 @@ export class IrcBus implements IrcBusApi {
 	 */
 	lastMessageAt(from: string, to: string): number | undefined {
 		return this.#lastReply.get(from)?.get(to)?.ts;
+	}
+	/** The latest direct ask `from` sent `agentId` that no reply has threaded yet; see {@link IrcBusApi.latestDirectIn}. */
+	latestDirectIn(agentId: string, from: string): DirectInbound | undefined {
+		return this.#latestDirectIn.get(agentId)?.get(from);
 	}
 
 	async #deliver(
@@ -656,6 +674,24 @@ export class IrcBus implements IrcBusApi {
 	/** Fan out to deliver listeners (mirrors the send-listener loop; a
 	 *  throwing observer never blocks delivery). */
 	#notifyDeliver(message: IrcMessage): void {
+		// A direct inbound ask (not broadcast/progress/relay, not already an
+		// answer) may still be answered: remember it so a later reply without
+		// explicit `replyTo` can auto-thread to it.
+		if (!message.broadcast && !message.progress && !message.wakeRelay && !message.replyTo) {
+			let bySender = this.#latestDirectIn.get(message.to);
+			if (!bySender) {
+				bySender = new Map();
+				this.#latestDirectIn.set(message.to, bySender);
+			}
+			const previous = bySender.get(message.from);
+			if (!previous || previous.at <= message.ts) {
+				bySender.set(message.from, {
+					id: message.id,
+					...(message.fromSessionId ? { fromSessionId: message.fromSessionId } : {}),
+					at: message.ts,
+				});
+			}
+		}
 		for (const listener of this.#deliverListeners) {
 			try {
 				listener(message);
